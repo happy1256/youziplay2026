@@ -1,0 +1,6 @@
+numpy
+opencv-python<5
+Pillow
+onnxruntime
+pyserial
+# Optional: install tflite-runtime separately only when using a TFLite model.

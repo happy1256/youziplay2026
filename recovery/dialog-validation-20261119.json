@@ -1,0 +1,40 @@
+[
+  {
+    "route": "auto",
+    "backends": [
+      "local"
+    ],
+    "answer": "一加一等于二。",
+    "seconds": 10.157014792999917,
+    "metrics": {
+      "reasoning_chars": 0,
+      "first_content_seconds": 8.783,
+      "first_reasoning_seconds": null,
+      "upgraded_to_api": false,
+      "initial_backend": "local",
+      "backend": "local",
+      "local_history_messages": 0,
+      "local_history_chars": 0,
+      "local_system_chars": 98,
+      "local_max_tokens": 32
+    },
+    "note": ""
+  },
+  {
+    "route": "api",
+    "backends": [
+      "api"
+    ],
+    "answer": "二。",
+    "seconds": 1.4049963499999194,
+    "metrics": {
+      "reasoning_chars": 19,
+      "first_content_seconds": 1.401,
+      "first_reasoning_seconds": 1.146,
+      "upgraded_to_api": false,
+      "initial_backend": "api",
+      "backend": "api"
+    },
+    "note": ""
+  }
+]

@@ -1,0 +1,21 @@
+{
+  "model_note": "Custom weapon model yolo/board/best.onnx (2 classes: 0=pistol, 1=knife). Class IDs here must match the trained model labels; the COCO yolov8n model (knife=43) is not used for weapon detection.",
+  "classes": [
+    {
+      "id": 1,
+      "model_name": "knife",
+      "display_name": "疑似刀具",
+      "enabled": true,
+      "min_confidence": 0.8,
+      "phrase": "警告，检测到疑似刀具，请保持距离。"
+    },
+    {
+      "id": 0,
+      "model_name": "pistol",
+      "display_name": "疑似枪械",
+      "enabled": true,
+      "min_confidence": 0.8,
+      "phrase": "警告，检测到疑似枪械，请立即远离。"
+    }
+  ]
+}

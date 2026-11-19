@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "files": {
+    "pc_tool/models/local-ai/Qwen3.5-0.8B-Q4_K_M.gguf": {
+      "sha256": "bd258782e35f7f458f8aced1adc053e6e92e89bc735ba3be89d38a06121dc517",
+      "size": 532517120
+    },
+    "pc_tool/models/local-ai/Qwen3.5-0.8B-Q4_K_M.gguf.source.json": {
+      "sha256": "68c2c8a2e124bf6647fc38184937a5f3fe4f773c7c6a0add3ce6b234ff5dfc16",
+      "size": 191
+    },
+    "pc_tool/models/local-ai/mmproj-F16.gguf": {
+      "sha256": "56e4c6cfe73b0c82e3e82bc518d7591997e61d81f723fc41a586f4fa69ea2453",
+      "size": 204987232
+    },
+    "pc_tool/models/local-ai/mmproj-F16.gguf.source.json": {
+      "sha256": "e8306b2e64b3f0f166ec4a45089f9ed6141355acc29f88657c7ea56c60a59c39",
+      "size": 191
+    },
+    "pc_tool/models/local-ai/unsloth_Qwen3.5-0.8B-GGUF.json": {
+      "sha256": "9fc2cab1f66cccd99de0afa861d84c6b768c66b415eefa86522c9ee996dfbec4",
+      "size": 11699
+    }
+  }
+}

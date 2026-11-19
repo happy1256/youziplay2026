@@ -1,0 +1,7 @@
+# Install ONLY into runtime/yolov8-safety-venv. Main face environment is untouched.
+numpy==1.26.4
+opencv-python==4.10.0.84
+onnxruntime==1.19.2
+onnx==1.16.2
+ultralytics==8.3.0
+pyyaml>=6.0,<7

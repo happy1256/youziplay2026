@@ -1,0 +1,14 @@
+[Unit]
+Description=DUOjianbaoweishi local Qwen llama.cpp service
+After=local-fs.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/duojianbaoweishi-llm
+Restart=on-failure
+RestartSec=5
+Nice=7
+TimeoutStopSec=20
+
+[Install]
+WantedBy=multi-user.target

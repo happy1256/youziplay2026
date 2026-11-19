@@ -1,0 +1,6 @@
+#!/bin/bash
+set -euo pipefail
+export GUARD_PYTHON=/root/.venvs/duojianbaoweishi-denseface/bin/python3
+export FORCE_DISPLAY=:1
+export XAUTHORITY=/root/.Xauthority
+exec /usr/bin/bash '/root/ DUOjianbaoweishi/baoanxuncha-shangweiji/pc_tool/scripts/start.sh'

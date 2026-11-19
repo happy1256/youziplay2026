@@ -1,0 +1,7 @@
+{
+  "source": "https://github.com/ggml-org/llama.cpp/archive/refs/heads/master.tar.gz",
+  "archive_sha256": "9b5ee34e752a019948a9c257c60f6f3fd22c2c043e3609e2150290001e75b610",
+  "archive_bytes": 39454770,
+  "binary": "/opt/llama.cpp/build/bin/llama-server",
+  "version": "version: 1.0.0-dev (build 0, commit unknown)\nbuilt with GNU 11.4.0 for Linux aarch64"
+}

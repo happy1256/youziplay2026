@@ -1,0 +1,17 @@
+[Unit]
+Description=DUOjianbaoweishi patrol guard upper computer
+After=graphical.target
+Wants=graphical.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/duojianbaoweishi-guard
+Restart=on-failure
+RestartSec=5
+KillSignal=SIGINT
+TimeoutStopSec=20
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=graphical.target

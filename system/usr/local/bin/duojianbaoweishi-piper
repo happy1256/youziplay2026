@@ -1,0 +1,3 @@
+#!/bin/bash
+set -euo pipefail
+exec /root/.venvs/duojianbaoweishi-piper/bin/python3 '/root/ DUOjianbaoweishi/baoanxuncha-shangweiji/pc_tool/scripts/piper_server.py' --host 127.0.0.1 --port 8179 --zh '/root/ DUOjianbaoweishi/baoanxuncha-shangweiji/pc_tool/models/piper/zh_CN-huayan-medium.onnx' --en '/root/ DUOjianbaoweishi/baoanxuncha-shangweiji/pc_tool/models/piper/en_US-amy-medium.onnx'

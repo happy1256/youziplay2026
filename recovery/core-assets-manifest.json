@@ -1,0 +1,241 @@
+{
+  "schema": 1,
+  "files": {
+    "pc_tool/requirements-safety.txt": {
+      "sha256": "963ebf8d15d51cee914d87cdab9393a53eda68ee720aef69e836f4efd68319b4",
+      "size": 190
+    },
+    "pc_tool/dialog_presets.json": {
+      "sha256": "2584328944f62c352aa279d5fef60ce186b37e3fb06ecd76bf00b0b4213917b8",
+      "size": 384
+    },
+    "pc_tool/safety_yolov8/assets/best_fp16.om": {
+      "sha256": "e2c24fb7ed2bde7b6e22e724f01b71cab995de8225c52133155de62d962d5bef",
+      "size": 23145320
+    },
+    "pc_tool/models/denseface/face_landmarker.task": {
+      "sha256": "64184e229b263107bc2b804c6625db1341ff2bb731874b0bcc2fe6544e0bc9ff",
+      "size": 3758596
+    },
+    "pc_tool/models/denseface/face_recognition_sface_2021dec.onnx": {
+      "sha256": "0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79",
+      "size": 38696353
+    },
+    "pc_tool/requirements-dense.lock.txt": {
+      "sha256": "ea8fe5b544810a0b2a8014f2ced7d87319388adfc348e6ce6a0dd055a28dcf9f",
+      "size": 573
+    },
+    "pc_tool/models/piper/zh_CN-huayan-medium.onnx": {
+      "sha256": "9929917bf8cabb26fd528ea44d3a6699c11e87317a14765312420be230be0f3d",
+      "size": 63201294
+    },
+    "pc_tool/models/piper/zh_CN-huayan-medium.onnx.json": {
+      "sha256": "d521dc45504a8ccc99e325822b35946dd701840bfb07e3dbb31a40929ed6a82b",
+      "size": 4822
+    },
+    "pc_tool/models/piper/en_US-amy-medium.onnx": {
+      "sha256": "b3a6e47b57b8c7fbe6a0ce2518161a50f59a9cdd8a50835c02cb02bdd6206c18",
+      "size": 63201294
+    },
+    "pc_tool/models/piper/en_US-amy-medium.onnx.json": {
+      "sha256": "95a23eb4d42909d38df73bb9ac7f45f597dbfcde2d1bf9526fdeaf5466977d77",
+      "size": 4882
+    },
+    "recovery/wheelhouse-dense/absl_py-2.3.1-py3-none-any.whl": {
+      "sha256": "eeecf07f0c2a93ace0772c92e596ace6d3d3996c042b2128459aaae2a76de11d",
+      "size": 135811
+    },
+    "recovery/wheelhouse-dense/attrs-26.1.0-py3-none-any.whl": {
+      "sha256": "c647aa4a12dfbad9333ca4e71fe62ddc36f4e63b2d260a37a8b83d2f043ac309",
+      "size": 67548
+    },
+    "recovery/wheelhouse-dense/cffi-2.0.0-cp39-cp39-manylinux2014_aarch64.manylinux_2_17_aarch64.whl": {
+      "sha256": "3f4d46d8b35698056ec29bca21546e1551a205058ae1a181d871e278b0b28165",
+      "size": 216498
+    },
+    "recovery/wheelhouse-dense/contourpy-1.3.0-cp39-cp39-manylinux_2_17_aarch64.manylinux2014_aarch64.whl": {
+      "sha256": "e12968fdfd5bb45ffdf6192a590bd8ddd3ba9e58360b29683c6bb71a7b41edca",
+      "size": 309167
+    },
+    "recovery/wheelhouse-dense/cycler-0.12.1-py3-none-any.whl": {
+      "sha256": "85cef7cff222d8644161529808465972e51340599459b8ac3ccbac5a854e0d30",
+      "size": 8321
+    },
+    "recovery/wheelhouse-dense/flatbuffers-25.12.19-py2.py3-none-any.whl": {
+      "sha256": "7634f50c427838bb021c2d66a3d1168e9d199b0607e6329399f04846d42e20b4",
+      "size": 26661
+    },
+    "recovery/wheelhouse-dense/fonttools-4.60.2-cp39-cp39-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl": {
+      "sha256": "fe905403fe59683b0e9a45f234af2866834376b8821f34633b1c76fb731b6311",
+      "size": 4878073
+    },
+    "recovery/wheelhouse-dense/importlib_metadata-8.7.0-py3-none-any.whl": {
+      "sha256": "e5dd1551894c77868a30651cef00984d50e1002d06942a7101d34870c5f02afd",
+      "size": 27656
+    },
+    "recovery/wheelhouse-dense/importlib_resources-6.5.2-py3-none-any.whl": {
+      "sha256": "789cfdc3ed28c78b67a06acb8126751ced69a3d5f79c095a98298cd8a760ccec",
+      "size": 37461
+    },
+    "recovery/wheelhouse-dense/jax-0.4.30-py3-none-any.whl": {
+      "sha256": "289b30ae03b52f7f4baf6ef082a9f4e3e29c1080e22d13512c5ecf02d5f1a55b",
+      "size": 2009197
+    },
+    "recovery/wheelhouse-dense/jaxlib-0.4.30-cp39-cp39-manylinux2014_aarch64.whl": {
+      "sha256": "11602d5556e8baa2f16314c36518e9be4dfae0c2c256a361403fb29dc9dc79a4",
+      "size": 67784388
+    },
+    "recovery/wheelhouse-dense/kiwisolver-1.4.7-cp39-cp39-manylinux_2_17_aarch64.manylinux2014_aarch64.whl": {
+      "sha256": "79849239c39b5e1fd906556c474d9b0439ea6792b637511f3fe3a41158d89ca8",
+      "size": 1391879
+    },
+    "recovery/wheelhouse-dense/matplotlib-3.9.4-cp39-cp39-manylinux_2_17_aarch64.manylinux2014_aarch64.whl": {
+      "sha256": "6bb0141a21aef3b64b633dc4d16cbd5fc538b727e4958be82a0e1c92a234160e",
+      "size": 8201838
+    },
+    "recovery/wheelhouse-dense/mediapipe-0.10.18-cp39-cp39-manylinux_2_17_aarch64.manylinux2014_aarch64.whl": {
+      "sha256": "953c0942d5f5788b201abc1d9a76b7f47fe32e735a877b3d5700ae1452375878",
+      "size": 33098370
+    },
+    "recovery/wheelhouse-dense/ml_dtypes-0.5.4-cp39-cp39-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl": {
+      "sha256": "88c982aac7cb1cbe8cbb4e7f253072b1df872701fcaf48d84ffbb433b6568f24",
+      "size": 5046025
+    },
+    "recovery/wheelhouse-dense/numpy-1.26.4-cp39-cp39-manylinux_2_17_aarch64.manylinux2014_aarch64.whl": {
+      "sha256": "d5241e0a80d808d70546c697135da2c613f30e28251ff8307eb72ba696945764",
+      "size": 14226281
+    },
+    "recovery/wheelhouse-dense/opencv_contrib_python-4.11.0.86-cp37-abi3-manylinux_2_17_aarch64.manylinux2014_aarch64.whl": {
+      "sha256": "f21034bc8b00eb286a0a0a92b99767bf596bfe426cf4bc2e79647d64ad0dd6da",
+      "size": 47870560
+    },
+    "recovery/wheelhouse-dense/opt_einsum-3.4.0-py3-none-any.whl": {
+      "sha256": "69bb92469f86a1565195ece4ac0323943e83477171b91d24c35afe028a90d7cd",
+      "size": 71932
+    },
+    "recovery/wheelhouse-dense/packaging-26.3-py3-none-any.whl": {
+      "sha256": "d7193f7c8e4e93f444fde0262bf90af30e16fa0ad0ad44cb553c87339b23cd1c",
+      "size": 129956
+    },
+    "recovery/wheelhouse-dense/pillow-11.0.0-cp39-cp39-manylinux_2_17_aarch64.manylinux2014_aarch64.whl": {
+      "sha256": "eda2616eb2313cbb3eebbe51f19362eb434b18e3bb599466a1ffa76a033fb916",
+      "size": 4179756
+    },
+    "recovery/wheelhouse-dense/pip-25.2-py3-none-any.whl": {
+      "sha256": "6d67a2b4e7f14d8b31b8b52648866fa717f45a1eb70e83002f4331d07e953717",
+      "size": 1752557
+    },
+    "recovery/wheelhouse-dense/protobuf-4.25.8-cp37-abi3-manylinux2014_aarch64.whl": {
+      "sha256": "9ad7ef62d92baf5a8654fbb88dac7fa5594cfa70fd3440488a5ca3bfc6d795a7",
+      "size": 294005
+    },
+    "recovery/wheelhouse-dense/pycparser-2.23-py3-none-any.whl": {
+      "sha256": "e5c6e8d3fbad53479cab09ac03729e0a9faf2bee3db8208a550daf5af81a5934",
+      "size": 118140
+    },
+    "recovery/wheelhouse-dense/pyparsing-3.3.3-py3-none-any.whl": {
+      "sha256": "ece8c00a69cf01b45d0b1dedabb469c90d8caf996d4fda40f147627a122849a4",
+      "size": 126420
+    },
+    "recovery/wheelhouse-dense/pyserial-3.5-py2.py3-none-any.whl": {
+      "sha256": "c4451db6ba391ca6ca299fb3ec7bae67a5c55dde170964c7a14ceefec02f2cf0",
+      "size": 90585
+    },
+    "recovery/wheelhouse-dense/python_dateutil-3.0.0-py2.py3-none-any.whl": {
+      "sha256": "3c79630202e4152c6add678446984236efe4f57e84d8e892aab0637bab82e9fd",
+      "size": 94659
+    },
+    "recovery/wheelhouse-dense/requirements-dense.lock.txt": {
+      "sha256": "ea8fe5b544810a0b2a8014f2ced7d87319388adfc348e6ce6a0dd055a28dcf9f",
+      "size": 573
+    },
+    "recovery/wheelhouse-dense/scipy-1.13.1-cp39-cp39-manylinux_2_17_aarch64.manylinux2014_aarch64.whl": {
+      "sha256": "d533654b7d221a6a97304ab63c41c96473ff04459e404b83275b60aa8f4b7004",
+      "size": 33732190
+    },
+    "recovery/wheelhouse-dense/sentencepiece-0.2.2-cp39-cp39-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl": {
+      "sha256": "741b4b367140e9b5c36b5a14c72179f2c946d991ea9a7c031a2a1ee6ad097b99",
+      "size": 1323140
+    },
+    "recovery/wheelhouse-dense/SHA256SUMS": {
+      "sha256": "9f311e25c4ab90f2a08f7f895f9ac01a4421a8e5ee9cb7bbd33aaf9280a315bd",
+      "size": 3702
+    },
+    "recovery/wheelhouse-dense/six-1.17.0-py2.py3-none-any.whl": {
+      "sha256": "4721f391ed90541fddacab5acf947aa0d3dc7d27b2e1e8eda2be8970586c3274",
+      "size": 11050
+    },
+    "recovery/wheelhouse-dense/sounddevice-0.5.1-py3-none-any.whl": {
+      "sha256": "e2017f182888c3f3c280d9fbac92e5dbddac024a7e3442f6e6116bd79dab8a9c",
+      "size": 32276
+    },
+    "recovery/wheelhouse-dense/tzdata-2026.6-py2.py3-none-any.whl": {
+      "sha256": "0a10eec6e13ef16b627fabed9a5f2ba61a62b1c67f327305f4e7e412a70b4aec",
+      "size": 348210
+    },
+    "recovery/wheelhouse-dense/WHEELHOUSE_MANIFEST.json": {
+      "sha256": "538a58245167ca0fb0ad07f47a0c65d6e59eb0360d56cf5970e978c790e77da3",
+      "size": 13860
+    },
+    "recovery/wheelhouse-dense/zipp-3.23.0-py3-none-any.whl": {
+      "sha256": "071652d6115ed432f5ce1d34c336c0adfd6a884660d1e9712a256d3d3bd4b14e",
+      "size": 10276
+    },
+    "recovery/wheelhouse-piper/coloredlogs-15.0.1-py2.py3-none-any.whl": {
+      "sha256": "612ee75c546f53e92e70049c9dbfcc18c935a2b9a53b66085ce9ef6a6e5c0934",
+      "size": 46018
+    },
+    "recovery/wheelhouse-piper/flatbuffers-25.12.19-py2.py3-none-any.whl": {
+      "sha256": "7634f50c427838bb021c2d66a3d1168e9d199b0607e6329399f04846d42e20b4",
+      "size": 26661
+    },
+    "recovery/wheelhouse-piper/humanfriendly-10.0-py2.py3-none-any.whl": {
+      "sha256": "1697e1a8a8f550fd43c2865cd84542fc175a61dcb779b6fee18cf6b6ccba1477",
+      "size": 86794
+    },
+    "recovery/wheelhouse-piper/mpmath-1.3.0-py3-none-any.whl": {
+      "sha256": "a0b2b9fe80bbcd81a6647ff13108738cfb482d481d826cc0e02f5b35e5c88d2c",
+      "size": 536198
+    },
+    "recovery/wheelhouse-piper/numpy-1.26.4-cp39-cp39-manylinux_2_17_aarch64.manylinux2014_aarch64.whl": {
+      "sha256": "d5241e0a80d808d70546c697135da2c613f30e28251ff8307eb72ba696945764",
+      "size": 14226281
+    },
+    "recovery/wheelhouse-piper/numpy-2.0.2-cp39-cp39-manylinux_2_17_aarch64.manylinux2014_aarch64.whl": {
+      "sha256": "1e795a8be3ddbac43274f18588329c72939870a16cae810c2b73461c40718ab1",
+      "size": 13912596
+    },
+    "recovery/wheelhouse-piper/onnxruntime-1.19.2-cp39-cp39-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl": {
+      "sha256": "df2a94179a42d530b936f154615b54748239c2908ee44f0d722cb4df10670f68",
+      "size": 11498178
+    },
+    "recovery/wheelhouse-piper/packaging-26.3-py3-none-any.whl": {
+      "sha256": "d7193f7c8e4e93f444fde0262bf90af30e16fa0ad0ad44cb553c87339b23cd1c",
+      "size": 129956
+    },
+    "recovery/wheelhouse-piper/pathvalidate-3.3.1-py3-none-any.whl": {
+      "sha256": "5263baab691f8e1af96092fa5137ee17df5bdfbd6cff1fcac4d6ef4bc2e1735f",
+      "size": 24305
+    },
+    "recovery/wheelhouse-piper/pip-25.3-py3-none-any.whl": {
+      "sha256": "9655943313a94722b7774661c21049070f6bbb0a1516bf02f7c8d5d9201514cd",
+      "size": 1778622
+    },
+    "recovery/wheelhouse-piper/piper_tts-1.8.0-cp39-abi3-manylinux_2_17_aarch64.manylinux2014_aarch64.manylinux_2_28_aarch64.whl": {
+      "sha256": "3f60c1917de6d8e8033f395878ad3f88f6dfee88a8b05f98971a275f76a38484",
+      "size": 34131751
+    },
+    "recovery/wheelhouse-piper/protobuf-6.33.6-cp39-abi3-manylinux2014_aarch64.whl": {
+      "sha256": "e2afbae9b8e1825e3529f88d514754e094278bb95eadc0e199751cdd9a2e82a2",
+      "size": 324610
+    },
+    "recovery/wheelhouse-piper/pyreadline3-3.5.6-py3-none-any.whl": {
+      "sha256": "8449b734232e42a5dcd74048e39b60db2839a4c38cf3ae2bf7707d58b5389c0d",
+      "size": 85243
+    },
+    "recovery/wheelhouse-piper/sympy-1.14.0-py3-none-any.whl": {
+      "sha256": "e091cc3e99d2141a0ba2847328f5479b05d94a6635cb96148ccb3f34671bd8f5",
+      "size": 6299353
+    }
+  }
+}

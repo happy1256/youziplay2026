@@ -1,0 +1,356 @@
+{
+  "date_local": "2026-11-18 22:50:52 CST",
+  "project": "/root/ DUOjianbaoweishi/baoanxuncha-shangweiji/pc_tool",
+  "seconds": 60,
+  "samples": 60,
+  "services": {
+    "duojianbaoweishi-guard.service": {
+      "active": "active",
+      "enabled": "enabled",
+      "restart_count": 0
+    },
+    "duojianbaoweishi-piper.service": {
+      "active": "active",
+      "enabled": "enabled",
+      "restart_count": 0
+    },
+    "duojianbaoweishi-llm.service": {
+      "active": "active",
+      "enabled": "enabled",
+      "restart_count": 0
+    },
+    "vncserver@1.service": {
+      "active": "active",
+      "enabled": "enabled",
+      "restart_count": 0
+    }
+  },
+  "frame_delta": 849,
+  "analysis_delta": 507,
+  "detected_face_peak": 1,
+  "safety_processed_delta": 74,
+  "safety_stages": [
+    "paused",
+    "ready"
+  ],
+  "ui_lag_sample_p95_ms": 26.579356000002008,
+  "ui_event_loop_rolling_p95_ms": 22.891884000091522,
+  "analysis_result_age_sample_p95_ms": 272.1229849998963,
+  "face_result_age_rolling_p95_ms": 255.42405899977894,
+  "camera_errors_delta": 0,
+  "serial_tx_errors_delta": 0,
+  "serial_rx_errors_delta": 0,
+  "firmware": "1.22",
+  "protocol": "2",
+  "tracking": false,
+  "output_enabled": false,
+  "pwm_us": [
+    0,
+    0
+  ],
+  "deepseek_key_present": true,
+  "safety": {
+    "stage": "ready",
+    "message": "Safety detector ready",
+    "offered": 235,
+    "dropped": 1,
+    "pid": 8456,
+    "quota": {
+      "kind": "cgroup-v1",
+      "cpu_fraction_cap": 0.3,
+      "available_cores": 3,
+      "quota_us": 90000,
+      "period_us": 100000,
+      "paused": false,
+      "hard_quota": true,
+      "cpu_usage_ns": 14815199639,
+      "memory_bytes": 471736320,
+      "cpu_stat": "nr_periods 1667\nnr_throttled 26\nthrottled_time 219066627\nnr_bursts 0\nburst_time 0"
+    },
+    "worker": {
+      "stage": "ready",
+      "message": "Safety detector ready",
+      "pid": 8456,
+      "updated_at": 3109.071921632,
+      "processed": 234,
+      "inference_ms": 106.75973099978364,
+      "providers": [
+        "Ascend NPU"
+      ],
+      "input_size": [
+        640,
+        640
+      ],
+      "weights": "/root/ DUOjianbaoweishi/baoanxuncha-shangweiji/pc_tool/safety_yolov8/assets/best_fp16.om",
+      "class_ids": [
+        1,
+        0
+      ],
+      "threads": 2
+    },
+    "cpu_load": 0.7272727272727273,
+    "stride": 5,
+    "face_fps": 9.87298563937537,
+    "face_ms": 69.4319950002864,
+    "providers": [
+      "Ascend NPU"
+    ],
+    "inference_ms": 106.75973099978364,
+    "processed": 234,
+    "restarts": 0
+  },
+  "last_state": {
+    "schema": 1,
+    "updated_monotonic": 3109.388547699,
+    "startup_phase": "complete",
+    "ui_lag_ms": 5.602309000369132,
+    "ui_lag_p95_ms": 22.891884000091522,
+    "face_age_ms": 136.21339799965426,
+    "face_age_p95_ms": 255.42405899977894,
+    "face_age_samples": 174,
+    "face_result_valid": true,
+    "face_stale": false,
+    "camera": {
+      "state": "online",
+      "state_text": "在线",
+      "frames": 2635,
+      "errors": 0,
+      "reopens": 1,
+      "fps": 15.7,
+      "last_error": "",
+      "capture": {
+        "width": 1280,
+        "height": 960,
+        "fps": 30.0,
+        "fourcc": "MJPG",
+        "device": "/dev/v4l/by-id/usb-USB_Camera_USB_Camera_250528004-video-index0"
+      },
+      "requested_fps": 30
+    },
+    "vision": {
+      "ready": true,
+      "model_kind": "dense-sface128",
+      "model_path": "models/w600k_r50.onnx",
+      "descriptor": "mp478-sface128-align112-v1:6d8431ec9806b00ba6d7a7c4",
+      "backend_text": "CPU · 478点 + SFace128",
+      "npu_available": false,
+      "npu_used": false,
+      "npu_message": "稠密识别使用CPU；未宣称使用Ascend NPU",
+      "error": "",
+      "detector_error": "",
+      "threshold": 0.5,
+      "detect_ms": 56.17605299994466,
+      "detect_fps": 10.18967145272075,
+      "analyzed_frames": 1604,
+      "analyzer": true,
+      "detection_width": 640,
+      "long_range": false,
+      "roi_active": false,
+      "detection_region": [
+        0,
+        0,
+        1280,
+        960
+      ],
+      "embed_backend": "opencv-sface-cpu",
+      "embed_ms": 74.27319599992188,
+      "faces": 1,
+      "identity_ms": 143.31885299998248,
+      "identity_dropped": 343
+    },
+    "safety": {
+      "stage": "ready",
+      "message": "Safety detector ready",
+      "offered": 235,
+      "dropped": 1,
+      "pid": 8456,
+      "quota": {
+        "kind": "cgroup-v1",
+        "cpu_fraction_cap": 0.3,
+        "available_cores": 3,
+        "quota_us": 90000,
+        "period_us": 100000,
+        "paused": false,
+        "hard_quota": true,
+        "cpu_usage_ns": 14815199639,
+        "memory_bytes": 471736320,
+        "cpu_stat": "nr_periods 1667\nnr_throttled 26\nthrottled_time 219066627\nnr_bursts 0\nburst_time 0"
+      },
+      "worker": {
+        "stage": "ready",
+        "message": "Safety detector ready",
+        "pid": 8456,
+        "updated_at": 3109.071921632,
+        "processed": 234,
+        "inference_ms": 106.75973099978364,
+        "providers": [
+          "Ascend NPU"
+        ],
+        "input_size": [
+          640,
+          640
+        ],
+        "weights": "/root/ DUOjianbaoweishi/baoanxuncha-shangweiji/pc_tool/safety_yolov8/assets/best_fp16.om",
+        "class_ids": [
+          1,
+          0
+        ],
+        "threads": 2
+      },
+      "cpu_load": 0.7272727272727273,
+      "stride": 5,
+      "face_fps": 9.87298563937537,
+      "face_ms": 69.4319950002864,
+      "providers": [
+        "Ascend NPU"
+      ],
+      "inference_ms": 106.75973099978364,
+      "processed": 234,
+      "restarts": 0
+    },
+    "dialog": {
+      "stage": "收听中",
+      "listening": true,
+      "error": ""
+    },
+    "gimbal": {
+      "state": "online",
+      "port": "/dev/serial/by-id/usb-1a86_USB_Single_Serial_5B21215699-if00",
+      "tx_age": 0.04970593799998824,
+      "rx_age": 0.0291550809997716,
+      "healthy": true,
+      "dry_run": false,
+      "firmware_link": true,
+      "tracking": false,
+      "pan": -40.0,
+      "tilt": 28.0,
+      "enable": false,
+      "actual_pan": -40.0,
+      "actual_tilt": 28.0,
+      "pan_us": 0,
+      "tilt_us": 0,
+      "estimated_pan": -40.0,
+      "estimated_tilt": 28.0,
+      "observation": {
+        "schema": 1,
+        "seq": 172,
+        "flags": 0,
+        "confidence": 100,
+        "visual_age_ms": null,
+        "visual_valid": false,
+        "home_active": false,
+        "search_active": false,
+        "axes": [
+          {
+            "target_deg": -40.0,
+            "planned_deg": -40.0,
+            "estimated_deg": -40.0,
+            "pwm_us": 0,
+            "planned_speed_dps": 0.0,
+            "error_px": -60,
+            "kp": 0.65,
+            "ki": 0.0,
+            "kd": 0.03,
+            "min_deg": -40.0,
+            "max_deg": 40.0,
+            "at_limit": false,
+            "measured_deg": null,
+            "current_ma": null,
+            "temperature_c": null,
+            "servo_connected": null
+          },
+          {
+            "target_deg": 28.0,
+            "planned_deg": 28.0,
+            "estimated_deg": 28.0,
+            "pwm_us": 0,
+            "planned_speed_dps": 0.0,
+            "error_px": 0,
+            "kp": 0.55,
+            "ki": 0.0,
+            "kd": 0.0,
+            "min_deg": -30.0,
+            "max_deg": 30.0,
+            "at_limit": false,
+            "measured_deg": null,
+            "current_ma": null,
+            "temperature_c": null,
+            "servo_connected": null
+          }
+        ],
+        "battery_mv": 11994,
+        "rx_frames": 27545,
+        "rx_errors": 7,
+        "mode": 0,
+        "status": 81,
+        "feedback_kind": "pwm_estimate"
+      },
+      "observation_age": 0.12390727899992271,
+      "observation_fresh": true,
+      "home_active": false,
+      "reset_count": 0,
+      "microstep_configured": false,
+      "microstep_sent_mask": 0,
+      "microstep_pulses": [
+        52,
+        52,
+        52,
+        52
+      ],
+      "microstep_degrees": [
+        0.4,
+        0.4,
+        0.4,
+        0.4
+      ],
+      "visual_source_id": null,
+      "visual_source_age_ms": null,
+      "visual_remaining_ms": 0.0,
+      "visual_pending": false,
+      "search_active": false,
+      "battery_mv": 11993,
+      "open_loop": true,
+      "stats": {
+        "tx_frames": 1797,
+        "tx_bytes": 17906,
+        "tx_errors": 2,
+        "rx_frames": 4317,
+        "rx_errors": 0,
+        "reconnects": 1,
+        "last_tx": 3109.338022793,
+        "last_rx": 3109.358578276
+      },
+      "handshake_state": "ok",
+      "firmware_version": "1.22",
+      "protocol_version": "2",
+      "capabilities": 223,
+      "capability_names": [
+        "状态帧",
+        "统计帧",
+        "轨迹参数",
+        "角度死区",
+        "跳过自检",
+        "视觉像素误差",
+        "双轴PWM观测"
+      ],
+      "uplink_mode": "binary-v2",
+      "port_note": "配置端口存在",
+      "error": "",
+      "debug_line": null
+    },
+    "preview_ms": 59.371505999934016,
+    "preview_dropped": 0,
+    "detect_ms": 56.17605299994466,
+    "detect_fps": 10.18967145272075,
+    "identity_ms": 143.31885299998248,
+    "identity_dropped": 343,
+    "control_loop_jitter_p95_ms": 6.11224033303491,
+    "tracking": false,
+    "ui_callbacks_dropped": 0,
+    "recognition_events_dropped": 0,
+    "threads": 22
+  },
+  "limits": [
+    "Identity, 1.5m recognition and physical gimbal movement not accepted by this health test."
+  ]
+}

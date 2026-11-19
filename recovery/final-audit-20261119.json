@@ -1,0 +1,57 @@
+{
+  "date": "2026-11-19",
+  "verified_files": 39,
+  "source_hash_mismatch": [],
+  "owners": 3,
+  "services": {
+    "duojianbaoweishi-guard": "active",
+    "duojianbaoweishi-llm": "active",
+    "duojianbaoweishi-piper": "active",
+    "vncserver@1": "active"
+  },
+  "startup_phase": "complete",
+  "tracking": false,
+  "pwm_us": [
+    0,
+    0
+  ],
+  "vision": {
+    "ready": true,
+    "model_kind": "dense-sface128",
+    "model_path": "models/w600k_r50.onnx",
+    "descriptor": "mp478-sface128-align112-v1:6d8431ec9806b00ba6d7a7c4",
+    "backend_text": "CPU · 478点 + SFace128",
+    "npu_available": false,
+    "npu_used": false,
+    "npu_message": "稠密识别使用CPU；未宣称使用Ascend NPU",
+    "error": "",
+    "detector_error": "",
+    "threshold": 0.5,
+    "detect_ms": 60.41165099986756,
+    "detect_fps": 10.181260270380463,
+    "analyzed_frames": 920,
+    "analyzer": true,
+    "detection_width": 640,
+    "long_range": false,
+    "roi_active": false,
+    "detection_region": [
+      0,
+      0,
+      1280,
+      960
+    ],
+    "embed_backend": "opencv-sface-cpu",
+    "embed_ms": 59.733285999755026,
+    "faces": 1,
+    "identity_ms": 125.62702500008527,
+    "identity_dropped": 50,
+    "primary_id": 30,
+    "visible_geometry_ids": [
+      30
+    ],
+    "preview_source": "geometry_exposure",
+    "roi_global_each_frame": true
+  },
+  "ui_lag_rolling_p95_ms": 16.136370999720384,
+  "analysis_age_rolling_p95_ms": 301.0046910003439
+}
