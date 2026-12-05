@@ -135,6 +135,7 @@ class PreviewRenderer:
         self.last_plan: Optional[ComposePlan] = None
         self._photo_size = None
         self._last_frame = None
+        self._last_entries = []
         self._last_png_at = 0.0
         self._panel = (0, 0)
         self._render_lock = threading.Lock()
@@ -171,9 +172,7 @@ class PreviewRenderer:
             self._prepared = None
         if prepared is None:
             return False
-        picture, plan, source_frame, compose_ms = prepared
-        self._last_frame = source_frame
-        self.last_plan = plan
+        picture, plan, source_frame, compose_ms, source_entries = prepared
         started = time.perf_counter()
         try:
             ok = self._blit(picture)
@@ -181,6 +180,7 @@ class PreviewRenderer:
             return False
         self.last_cost_ms = compose_ms + (time.perf_counter() - started) * 1000.0
         if ok:
+            self._last_frame=source_frame;self._last_entries=source_entries;self.last_plan=plan
             self.frames += 1
         return ok
 
@@ -210,7 +210,7 @@ class PreviewRenderer:
                     picture, plan = self._compose(frame, entries, tracking_info)
                 except Exception:
                     continue
-                prepared = (picture, plan, frame, (time.perf_counter() - started) * 1000.0)
+                prepared = (picture, plan, frame, (time.perf_counter() - started) * 1000.0,list(entries))
                 with self._render_lock:
                     if self._prepared is not None:
                         self.dropped += 1
@@ -262,6 +262,7 @@ class PreviewRenderer:
         self.photo = None
         self._photo_size = None
         self._last_frame = None
+        self._last_entries = []
         self._submitted_frame = None
         with self._render_lock:
             self._pending = None

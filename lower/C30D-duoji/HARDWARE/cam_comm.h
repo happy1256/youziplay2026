@@ -20,7 +20,7 @@
 
 /*======================= 固件/协议版本 =======================*/
 #define CAM_FW_VER_MAJOR        1       /* 固件主版本   */
-#define CAM_FW_VER_MINOR        22      /* 1.22: frame-gated one-period microsteps for continuous servos */
+#define CAM_FW_VER_MINOR        24      /* 1.24: graded 1..3x microstep quotas, same PWM amplitude/period */
 #define CAM_PROTO_VER           2       /* 上位机协议版本(0xAB 为向后兼容扩展) */
 
 /*======================= caps 能力位 =======================

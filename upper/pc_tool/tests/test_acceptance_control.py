@@ -61,6 +61,12 @@ def controller(app=None,clock=None):
 
 
 class AcceptanceLeaseTest(unittest.TestCase):
+    def test_ui_inspection_cannot_request_arbitrary_pages_or_motion_actions(self):
+        endpoint=controller()
+        with self.assertRaises(ValueError):endpoint.dispatch({'op':'ui_show','page':'track_start'})
+        with self.assertRaises(ValueError):endpoint.dispatch({'op':'ui_detail','kind':'delete','id':'resident'})
+        self.assertEqual(endpoint.app.control.started,0)
+
     def queued_start(self,endpoint):
         result=[]
         def call():

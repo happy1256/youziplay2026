@@ -14,7 +14,8 @@ class SpeechFrontEnd:
         self.rate=rate;self.window=rate//50
         self._pole=math.exp(-2*math.pi*70/rate)
         self._previous_input=0.;self._previous_output=0.;self._gain=1.
-        self._quiet=deque(maxlen=150);self._bootstrap=deque(maxlen=12)
+        self._quiet=deque(maxlen=150);self._bootstrap=deque(maxlen=75);self._windows_seen=0
+        self._stationary=deque(maxlen=75)  # 1.5 s, independent of the current VAD decision
         self._floor=-60.
 
     @staticmethod
@@ -31,17 +32,19 @@ class SpeechFrontEnd:
             block=filtered[offset:offset+self.window]
             if not block.size:continue
             rms=float(np.sqrt(np.mean(block*block)));level=self.db(rms);levels.append(level)
-            self._bootstrap.append(level)
-            if len(self._bootstrap)<12:
-                # A lower quantile avoids treating an initial vowel peak as
-                # the permanent noise floor; pre-roll retains these samples.
-                ordered=sorted(self._bootstrap);self._floor=min(-35.,ordered[len(ordered)//5])
+            self._stationary.append(level)
+            self._windows_seen+=1
+            if self._windows_seen<=150 and level>-85.:
+                # Calibrate during the first three seconds of capture, before
+                # ASR startup. USB startup zeros are not room-noise samples.
+                self._bootstrap.append(level);ordered=sorted(self._bootstrap)
+                self._floor=max(-85.,min(-25.,ordered[len(ordered)//2]))
             floor=self._floor;snr=level-floor
             speech=level>-58. and snr>=4.5
-            if not speech:
+            if not speech and level>-85.:
                 self._quiet.append(level)
                 ordered=sorted(self._quiet)
-                estimate=ordered[max(0,len(ordered)//5)]
+                estimate=ordered[len(ordered)//2]
                 self._floor+=.06*(estimate-self._floor)
                 self._floor=max(-85.,min(-25.,self._floor))
             if speech:
@@ -55,6 +58,16 @@ class SpeechFrontEnd:
             output[offset:offset+len(block)]=block*gains
             windows+=1
         output=np.clip(output,-30000,30000).astype('<i2')
+        # USB microphones often start with zeros before their gain settles.
+        # A floor learned from those zeros otherwise classifies the fan/hiss
+        # as speech forever: only non-speech frames used to update the floor.
+        # Relearn from sustained stationary sound, using robust percentiles;
+        # normal syllable-level modulation must not raise the noise floor.
+        if len(self._stationary)==self._stationary.maxlen:
+            ordered=sorted(self._stationary);low=ordered[len(ordered)//5];high=ordered[len(ordered)*9//10]
+            if high-low<6. and low>self._floor+6.:
+                self._floor=max(-85.,min(-25.,ordered[len(ordered)//2]))
+                self._quiet.clear();self._quiet.append(self._floor)
         enhanced_rms=float(np.sqrt(np.mean(output.astype(np.float64)**2))) if output.size else 0.
         raw_level=sum(levels)/len(levels) if levels else -90.
         return output.tobytes(),{'voice_active':voiced>=max(1,min(2,windows)),

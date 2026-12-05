@@ -94,10 +94,12 @@ class RoutingTest(unittest.TestCase):
         self.client=LocalAIClient(self.cfg)
 
     def test_instant_reply_uses_local_without_bearer_and_hides_raw_reasoning(self):
-        changes=[];result=self.client.stream('你好',on_delta=changes.append)
+        # Bare greetings now use the existing fixed reply; exercise an open turn.
+        changes=[];result=self.client.stream('你好，陪我聊聊',on_delta=changes.append)
         path,headers,payload=self.requests[-1]
         self.assertIn('/local/',path);self.assertNotIn('Authorization',headers)
-        self.assertFalse(payload['chat_template_kwargs']['enable_thinking'])
+        self.assertTrue(payload['chat_template_kwargs']['enable_thinking'])
+        self.assertEqual(payload['reasoning_budget_tokens'],32)
         self.assertEqual(result,'这是回答。');self.assertEqual(changes[0],'')
         self.assertNotIn('内部过程',str(changes)+str(self.client.history))
         self.assertIn('情绪基准0',payload['messages'][0]['content'])

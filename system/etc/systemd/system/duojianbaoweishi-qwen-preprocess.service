@@ -1,0 +1,12 @@
+[Unit]
+Description=Local Qwen bounded business intent preprocessing
+After=local-fs.target
+[Service]
+Type=simple
+ExecStart=/opt/llama.cpp/build/bin/llama-server --model "/root/ DUOjianbaoweishi/baoanxuncha-shangweiji/pc_tool/models/local-ai/Qwen3.5-0.8B-Q4_K_M.gguf" --host 127.0.0.1 --port 8081 --alias guard-qwen-intent --threads 2 --threads-batch 2 --ctx-size 512 --batch-size 64 --parallel 1 --n-gpu-layers 0 --reasoning off
+Nice=12
+CPUQuota=100%
+MemoryMax=1500M
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=15

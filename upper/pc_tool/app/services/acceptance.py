@@ -103,6 +103,11 @@ class AcceptanceControl:
                                 'source_age_ms':age if math.isfinite(age) else None,
                                 'source_at':self.clock()-age/1000. if math.isfinite(age) else None,
                                 'stale':stale,'shape':list(shape)}
+        trace_reader=getattr(self.app.vision,'latest_tracking_trace_sample',None)
+        if callable(trace_reader):
+            _samples,age,stale,_seq,_shape,trace=trace_reader()
+            state['visual_timing']=dict(trace,source_age_ms=age if math.isfinite(age) else None,
+                                        stale=bool(stale))
         with self.lock:
             state['acceptance']={'owned':self.owned,'pending':self.pending,
                                  'lease_remaining_ms':max(0.,self.deadline-self.clock())*1000.}
@@ -111,7 +116,43 @@ class AcceptanceControl:
     def dispatch(self,request):
         if not isinstance(request,dict):raise ValueError('验收请求需要JSON对象')
         op=request.get('op')
+        if op in ('ui_show','ui_inspect','ui_detail','ui_close_details'):
+            return self._ui_dispatch(request)
         if op=='status':return self.status()
+        if op=='health':
+            reader=getattr(self.app,'competition_snapshot',None)
+            if not callable(reader):raise ValueError('当前软件没有比赛健康检查接口')
+            return {'ok':True,'health':reader()}
+        if op=='evidence':
+            reader=getattr(self.app.control,'evidence_snapshot',None)
+            if not callable(reader):raise ValueError('当前控制服务没有证据记录器')
+            return {'ok':True,'evidence':reader(limit=request.get('limit',120),
+                                               after_id=request.get('after_id',0))}
+        if op in ('dialog_status','dialog_submit','dialog_reset','dialog_listen','dialog_cancel'):
+            dialog=getattr(self.app,'dialog',None)
+            if dialog is None:raise ValueError('对话服务尚未就绪')
+            if op=='dialog_status':
+                audio_level=getattr(self.app,'audio_level',None)
+                cache_reader=getattr(getattr(self.app,'tts',None),'cache_status',None)
+                cache=cache_reader() if callable(cache_reader) else {}
+                return {'ok':True,'dialog':dialog.snapshot(),'metrics':dict(dialog.client.last_metrics),
+                        'history_messages':len(dialog.client.history),'jobs':dialog._jobs.unfinished_tasks,
+                        'audio':audio_level() if callable(audio_level) else {},
+                        'tts_busy':bool(getattr(getattr(self.app,'tts',None),'busy',False)),
+                        'tts_cache':cache if isinstance(cache,dict) else {}}
+            if op=='dialog_submit':
+                text=request.get('text');route=request.get('route','auto')
+                if not isinstance(text,str) or not text.strip() or len(text)>2000:raise ValueError('请输入2000字以内文字')
+                if route not in ('auto','local','api'):raise ValueError('未知对话模式')
+                if dialog._jobs.unfinished_tasks:raise ValueError('上一轮对话尚未完成')
+                if not dialog.submit(text,route=route):raise ValueError('对话请求未被接受')
+            elif op=='dialog_reset':dialog.reset_context()
+            elif op=='dialog_cancel':dialog.cancel()
+            elif op=='dialog_listen':
+                enabled=request.get('enabled')
+                if type(enabled) is not bool:raise ValueError('监听开关需要布尔值')
+                dialog.listen(enabled)
+            return {'ok':True,'dialog':dialog.snapshot()}
         if op=='stop':
             self.stop_tracking();return {'ok':True,'stopped':True}
         if op=='track_renew':
@@ -169,6 +210,55 @@ class AcceptanceControl:
             self.stop_tracking();raise ValueError('界面正在关闭')
         if not done.wait(1.2):
             self.stop_tracking();raise ValueError('界面响应超时，已撤销启动')
+        return result
+
+    def _ui_dispatch(self,request):
+        """Allowlisted UI inspection on the existing private acceptance socket.
+
+        These operations cannot press motion, delete, edit or alarm buttons.
+        All Tk access stays on its owning thread.
+        """
+        op=request['op'];done=threading.Event();expired=threading.Event()
+        result={'ok':False,'error':'界面检查超时'}
+        page=request.get('page')
+        if op=='ui_show' and page not in ('home','enroll','manage','attendance','gimbal','voice','settings'):
+            raise ValueError('未知界面页面')
+        kind=request.get('kind');identifier=request.get('id')
+        if op=='ui_detail' and (kind not in ('owner','event','stranger') or
+                               not isinstance(identifier,(str,int)) or len(str(identifier))>128):
+            raise ValueError('无效的只读详情请求')
+        def inspect():
+            if expired.is_set():done.set();return
+            try:
+                from app.ui.details import FaceDetailsWindow,show_face_details
+                if op=='ui_show':
+                    result.update(ok=bool(self.app.show_page(page)))
+                elif op=='ui_detail':
+                    show_face_details(self.app,kind,identifier);result.update(ok=True)
+                elif op=='ui_close_details':
+                    for win in self.app.root.winfo_children():
+                        if isinstance(win,FaceDetailsWindow):win.close()
+                    result.update(ok=True)
+                else:
+                    buttons=[]
+                    def walk(widget):
+                        if widget.winfo_class() in ('TButton','Button','TCheckbutton'):
+                            buttons.append(dict(text=str(widget.cget('text')),
+                                command=bool(widget.cget('command')),
+                                state=str(widget.cget('state')),visible=bool(widget.winfo_ismapped()),
+                                x=widget.winfo_rootx(),y=widget.winfo_rooty(),
+                                width=widget.winfo_width(),height=widget.winfo_height()))
+                        for child in widget.winfo_children():walk(child)
+                    walk(self.app.root)
+                    windows=[win for win in self.app.root.winfo_children() if isinstance(win,FaceDetailsWindow)]
+                    result.update(ok=True,page=type(self.app._current).__name__,buttons=buttons,
+                        details=[dict(loading=win._loading,has_photo=win._photo is not None,
+                            image_count=len(win._images),status=str(win.status.cget('text')),
+                            metadata_chars=len(win.metadata.get('1.0','end').strip())) for win in windows])
+            except Exception as exc:result.update(ok=False,error=str(exc))
+            finally:done.set()
+        if not self.app.post(inspect,critical=True):raise ValueError('界面正在关闭')
+        if not done.wait(1.5):expired.set()
         return result
 
     def stop_tracking(self):

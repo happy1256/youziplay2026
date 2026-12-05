@@ -1,8 +1,0 @@
-{
-  "source": "Nextcloud-AI/vosk-models",
-  "revision": "06f2f156dcd79092400891afb6cf8101e54f6ba2",
-  "model": "/root/ DUOjianbaoweishi/baoanxuncha-shangweiji/pc_tool/models/vosk-cn",
-  "files": 14,
-  "bytes": 68292271,
-  "vosk": "0.3.45"
-}

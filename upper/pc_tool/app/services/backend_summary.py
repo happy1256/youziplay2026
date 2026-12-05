@@ -138,6 +138,64 @@ def period_args(text):
     return {}
 
 
+def voice_demo_summary(path, intent, person='', now=None):
+    """Read the five fixed voice-demo queries from the live SQLite database.
+
+    The intent and person name are selected by code; user text never becomes SQL.
+    """
+    now = now or datetime.now()
+    start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    morning_end = start.replace(hour=12)
+    end = now + timedelta(microseconds=1)
+    path = Path(path)
+    if not path.is_file():
+        raise SummaryUnavailable('数据库文件不存在')
+    try:
+        with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True, timeout=1)) as db:
+            db.row_factory = sqlite3.Row
+            db.execute('PRAGMA query_only=ON')
+            tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            required = {'owners', 'events'}
+            if not required.issubset(tables):
+                raise SummaryUnavailable('业务数据表不完整')
+            iso_start, iso_end = start.isoformat(), end.isoformat()
+            if intent == 'passage':
+                row = db.execute("SELECT COUNT(*) FROM events WHERE kind='owner' AND event_time>=? AND event_time<?",
+                                 (iso_start, iso_end)).fetchone()
+                return {'count': int(row[0])}
+            if intent == 'strangers_today':
+                ids = {row[0] for row in db.execute("""SELECT DISTINCT stranger_id FROM events
+                    WHERE kind IN ('stranger','unrecognized') AND COALESCE(stranger_id,'')<>''
+                    AND event_time>=? AND event_time<?""", (iso_start, iso_end))}
+                if 'strangers' in tables:
+                    ids.update(row[0] for row in db.execute("""SELECT stranger_id FROM strangers
+                        WHERE COALESCE(last_seen,created_at)>=? AND COALESCE(last_seen,created_at)<?""",
+                        (iso_start, iso_end)))
+                # Unlinked detections have no reliable identity for deduplication;
+                # never present event count as a count of distinct people.
+                return {'count': len(ids), 'archived': len(ids)}
+            if intent == 'person_morning':
+                row = db.execute("""SELECT event_time FROM events
+                    WHERE kind='owner' AND event_time>=? AND event_time<?
+                    AND (name=? OR name LIKE ? OR owner_id=?) ORDER BY event_time ASC LIMIT 1""",
+                    (start.isoformat(), morning_end.isoformat(), person, '%'+person+'%', person)).fetchone()
+                return {'event_time': row[0] if row else None}
+            if intent == 'alerts_today':
+                row = db.execute("""SELECT COUNT(*) FROM events
+                    WHERE kind IN ('weapon','weapon_review','suspicious','suspect')
+                    AND event_time>=? AND event_time<?""", (iso_start, iso_end)).fetchone()
+                return {'count': int(row[0])}
+            if intent == 'not_arrived':
+                total = int(db.execute('SELECT COUNT(*) FROM owners').fetchone()[0])
+                arrived = int(db.execute("""SELECT COUNT(DISTINCT owner_id) FROM events
+                    WHERE kind='owner' AND owner_id IS NOT NULL AND event_time>=? AND event_time<?""",
+                    (iso_start, iso_end)).fetchone()[0])
+                return {'total': total, 'not_arrived': max(0, total-arrived)}
+    except sqlite3.Error as exc:
+        raise SummaryUnavailable('数据库暂时无法读取') from exc
+    raise SummaryUnavailable('不支持的演示查询')
+
+
 def answer_summary(intent,s):
     c=s['counts'];p=s['period'];k=p['events_by_kind'] if p['explicit'] else s['events_by_kind']
     prefix=p['label'] if p['explicit'] else '库内现有'

@@ -1,8 +1,10 @@
 """C30D UART3 controls and protocol-v2 feedback."""
 from __future__ import annotations
 import math
+import tkinter as tk
 from tkinter import ttk, messagebox
 from .base import Page
+from core.protocol import c30d
 
 
 class GimbalPage(Page):
@@ -10,8 +12,17 @@ class GimbalPage(Page):
 
     def __init__(self, master, app):
         super().__init__(master, app)
+        self._manual_buttons=[];self._pid_buttons=[];self._diagnostic_result=''
         self.columnconfigure(0, weight=1)
-        link = ttk.LabelFrame(self, text='C30D · Type-C → UART3 · C6/B14', padding=10)
+        self.rowconfigure(0,weight=1);self._wheel_bindings=[]
+        self.canvas=tk.Canvas(self,highlightthickness=0);self.canvas.grid(row=0,column=0,sticky='nsew')
+        scrollbar=ttk.Scrollbar(self,command=self.canvas.yview);scrollbar.grid(row=0,column=1,sticky='ns')
+        self.canvas.configure(yscrollcommand=scrollbar.set)
+        body=ttk.Frame(self.canvas);body.columnconfigure(0,weight=1)
+        window=self.canvas.create_window((0,0),window=body,anchor='nw')
+        body.bind('<Configure>',lambda event:self.canvas.configure(scrollregion=self.canvas.bbox('all')))
+        self.canvas.bind('<Configure>',lambda event:self.canvas.itemconfigure(window,width=event.width))
+        link = ttk.LabelFrame(body, text='C30D · Type-C → UART3 · C6/B14', padding=10)
         link.grid(row=0, column=0, sticky='ew')
         ttk.Label(link, text='串口：' + app.config.serial.gimbal_port).grid(row=0, column=0, sticky='w')
         for col, (label, command) in enumerate([
@@ -23,7 +34,7 @@ class GimbalPage(Page):
         self.stats_label.grid(row=2, column=0, columnspan=4, sticky='w')
         self.diag_label = ttk.Label(link, wraplength=950)
         self.diag_label.grid(row=3, column=0, columnspan=4, sticky='w')
-        monitor = ttk.LabelFrame(self, text='双轴舵机观测 · 5Hz', padding=10)
+        monitor = ttk.LabelFrame(body, text='双轴舵机观测 · 5Hz', padding=10)
         monitor.grid(row=1, column=0, sticky='ew', pady=(8,0))
         columns = [('axis','通道'),('target','目标°'),('estimate','PWM估算°'),('pwm','脉宽us'),
                    ('speed','规划°/s'),('error','误差px'),('pid','视觉P/I/D'),('limit','限位')]
@@ -40,7 +51,7 @@ class GimbalPage(Page):
         self.monitor_label.grid(row=3,column=0,columnspan=8,sticky='w',pady=(5,0))
         ttk.Label(monitor,text='普通三线PWM：角度为PWM换算值；实际角度、电流、温度、接入/堵转检测无反馈接口。',
                   wraplength=950).grid(row=4,column=0,columnspan=8,sticky='w')
-        jog = ttk.LabelFrame(self, text='点动 / WASD（输入框外按键有效）', padding=10)
+        jog = ttk.LabelFrame(body, text='点动 / WASD（输入框外按键有效）', padding=10)
         jog.grid(row=2, column=0, sticky='ew', pady=10)
         ttk.Label(jog, text='步进角度').grid(row=0, column=0)
         self.step_var = ttk.Entry(jog, width=8)
@@ -51,21 +62,22 @@ class GimbalPage(Page):
                       ('左下', -1, -1), ('下 S', 0, -1), ('右下', 1, -1)]
         for i, (text, dx, dy) in enumerate(directions):
             command = self.center if dx is None else lambda dx=dx, dy=dy: self.jog(dx, dy)
-            ttk.Button(jog, text=text, width=10, command=command).grid(
-                row=1+i//3, column=i%3, padx=3, pady=3)
-        pose = ttk.LabelFrame(self, text='绝对显示角度：90°为原位；C6 0～180°、B14 60～120°', padding=10)
+            button=ttk.Button(jog,text=text,width=10,command=command)
+            button.grid(row=1+i//3,column=i%3,padx=3,pady=3);self._manual_buttons.append(button)
+        pose = ttk.LabelFrame(body, text='绝对显示角度：90°为原位；C6 0～180°、B14 60～120°', padding=10)
         pose.grid(row=3, column=0, sticky='ew')
         self.pan_var, self.tilt_var = ttk.Entry(pose, width=8), ttk.Entry(pose, width=8)
         for col, (name, widget) in enumerate([('PAN C6 右正', self.pan_var), ('TILT B14 上正', self.tilt_var)]):
             ttk.Label(pose, text=name).grid(row=0, column=col*2)
             widget.insert(0, '90')
             widget.grid(row=0, column=col*2+1, padx=5)
-        ttk.Button(pose, text='发送', command=self.send_angles).grid(row=0, column=4)
-        ttk.Button(pose, text='保持当前位置', command=self.hold).grid(row=0, column=5)
-        ttk.Button(pose, text='停止并保持', command=self.release).grid(row=0, column=6)
-        track = ttk.LabelFrame(self, text='人脸跟踪', padding=10)
+        send=ttk.Button(pose,text='发送',command=self.send_angles);send.grid(row=0,column=4)
+        self._manual_buttons.append(send)
+        ttk.Button(pose, text='停止当前运动', command=self.hold).grid(row=0, column=5)
+        ttk.Button(pose, text='停止并关闭PWM', command=self.release).grid(row=0, column=6)
+        track = ttk.LabelFrame(body, text='人脸跟踪', padding=10)
         track.grid(row=4, column=0, sticky='ew', pady=10)
-        ttk.Button(track, text='开始扫描/追踪', command=self.start_tracking).grid(row=0, column=0)
+        ttk.Button(track, text='开始人脸跟踪', command=self.start_tracking).grid(row=0, column=0)
         ttk.Button(track, text='停止跟踪', command=self.stop_tracking).grid(row=0, column=1)
         self.tracking_label = ttk.Label(track)
         self.tracking_label.grid(row=0, column=2)
@@ -80,14 +92,16 @@ class GimbalPage(Page):
                 entry.grid(row=row,column=col,padx=3,pady=2)
                 values.append(entry)
             self.pid_entries.append(values)
-            ttk.Button(track,text='应用 P / I / D',command=lambda axis=axis:self.apply_visual_pid(axis)).grid(row=row,column=4)
-        ttk.Label(self, text='115200 8N1；0x58 握手确认协议2后可跟踪。空格停止跟踪并保持。\n'
+            button=ttk.Button(track,text='应用 P / I / D',command=lambda axis=axis:self.apply_visual_pid(axis))
+            button.grid(row=row,column=4);self._pid_buttons.append(button)
+        ttk.Label(body, text='115200 8N1；0x58 握手确认协议2后可跟踪。空格停止跟踪并保持。\n'
                   'C6 水平、B14 俯仰；人脸误差统一到320宽，由C30D执行PID/限速。\n'
                   'OLED显示电压、PWM和占空比；方向装反时在设置页翻转对应误差方向。',
                   wraplength=950).grid(row=5, column=0, sticky='w')
         self._key_binding = self.winfo_toplevel().bind('<KeyPress>', self._key, add='+')
 
     def destroy(self):
+        self.on_hide()
         if self._key_binding:
             self.winfo_toplevel().unbind('<KeyPress>', self._key_binding)
         super().destroy()
@@ -103,21 +117,50 @@ class GimbalPage(Page):
         else: return
         return 'break'
 
-    def on_show(self): self.start_tick(200, self.refresh)
+    def on_show(self):
+        self.start_tick(200,self.refresh)
+        for sequence in ('<MouseWheel>','<Button-4>','<Button-5>'):
+            self._wheel_bindings.append((sequence,self.winfo_toplevel().bind(sequence,self._wheel,add='+')))
+
+    def on_hide(self):
+        for sequence,identifier in self._wheel_bindings:self.winfo_toplevel().unbind(sequence,identifier)
+        self._wheel_bindings=[];super().on_hide()
+
+    def _wheel(self,event):
+        if not self.winfo_ismapped():return
+        direction=-1 if getattr(event,'num',None)==4 or getattr(event,'delta',0)>0 else 1
+        self.canvas.yview_scroll(direction*3,'units');return 'break'
 
     def connect(self):
-        self.disconnect()
-        self.app.config.gimbal.enabled = True
-        self.app.config.serial.gimbal_enabled = True
-        self.app.control.start_gimbal()
+        def run():
+            self._disconnect_link()
+            self.app.config.gimbal.enabled=True;self.app.config.serial.gimbal_enabled=True
+            self.app.control.start_gimbal()
+        self.app.run_background('gimbal-link',run,'连接云台失败')
 
     def disconnect(self):
+        self.app.control.stop_tracking()
+        self.app.run_background('gimbal-link',self._disconnect_link,'断开云台失败')
+
+    def _disconnect_link(self):
         self.app.control.stop_tracking()
         if self.app.control.gimbal is not None:
             self.app.control.gimbal.stop()
             self.app.control.gimbal = None
 
+    def _manual_allowed(self):
+        link=self.app.control.gimbal
+        if link is None or not link.ready():
+            messagebox.showinfo('云台','请先连接云台并等待握手完成');return False
+        version=getattr(link,'firmware_version','')
+        if c30d.is_microstep_firmware(version):
+            messagebox.showinfo('云台','当前微步固件不执行绝对角度与旧式点动；可使用人脸跟踪和停止。');return False
+        if not c30d.supports_position_firmware(version):
+            messagebox.showinfo('云台','固件版本尚未确认，暂不发送旧位置控制指令。');return False
+        return True
+
     def center(self):
+        if not self._manual_allowed():return
         self.app.control.stop_tracking()
         self.app.control.center()
 
@@ -128,6 +171,7 @@ class GimbalPage(Page):
     def release(self): self.app.control.release()
 
     def jog(self, dx, dy):
+        if not self._manual_allowed():return
         try:
             step = float(self.step_var.get())
             if not math.isfinite(step) or not 0 < step <= 10: raise ValueError()
@@ -138,9 +182,14 @@ class GimbalPage(Page):
         self.app.control.jog(dx*step, dy*step)
 
     def send_angles(self):
+        if not self._manual_allowed():return
         try:
             pan, tilt = float(self.pan_var.get())-90., float(self.tilt_var.get())-90.
             if not math.isfinite(pan) or not math.isfinite(tilt): raise ValueError()
+            cfg=self.app.config.gimbal
+            if not cfg.pan_min<=pan<=cfg.pan_max or not cfg.tilt_min<=tilt<=cfg.tilt_max:
+                messagebox.showwarning('云台','当前范围：PAN %.0f～%.0f°，TILT %.0f～%.0f°'%
+                    (cfg.pan_min+90,cfg.pan_max+90,cfg.tilt_min+90,cfg.tilt_max+90));return
             self.app.control.stop_tracking()
             self.app.control.set_pose(pan, tilt)
         except ValueError:
@@ -160,17 +209,26 @@ class GimbalPage(Page):
             for term,value in zip(('kp','ki','kd'),gains):
                 setattr(self.app.config.gimbal,'visual_'+name+'_'+term,value)
             self.app.config.save()
-            self.app.log(('C6' if axis==0 else 'B14')+'视觉PID已发送并保存到上位机配置')
+            self.app.log(('C6' if axis==0 else 'B14')+'视觉PID已保存；跟踪运行时发送，停止时将在下次跟踪应用')
         except (ValueError,TypeError) as exc:
             messagebox.showwarning('视觉PID',str(exc))
 
     def diagnose(self):
-        link = self.app.control.gimbal
-        self.diag_label.configure(text=str(link.probe()) if link else '链路未启动')
+        def run():
+            link=self.app.control.gimbal
+            result=str(link.probe()) if link else '链路未启动，请先连接'
+            self._diagnostic_result=result
+        self.app.run_background('gimbal-probe',run,'云台诊断失败')
 
     def refresh(self):
         state = self.app.control.snapshot()
         gimbal = state['gimbal']
+        connected=bool(gimbal and gimbal.get('healthy'))
+        version=gimbal.get('firmware_version') if gimbal else None
+        micro=c30d.is_microstep_firmware(version)
+        position=c30d.supports_position_firmware(version)
+        for button in self._manual_buttons:button.configure(state='normal' if connected and position else 'disabled')
+        for button in self._pid_buttons:button.configure(state='normal' if connected else 'disabled')
         if gimbal:
             self.link_label.configure(text='{}｜{}｜{}{}'.format(
                 gimbal['state'], gimbal['port'], '模拟模式｜' if gimbal['dry_run'] else '',
@@ -184,7 +242,9 @@ class GimbalPage(Page):
                 gimbal['firmware_version'] or '--', gimbal['protocol_version'] or '--'))
             if gimbal['error']: self.diag_label.configure(text=gimbal['error'])
             elif gimbal.get('home_active'): self.diag_label.configure(text='下位机启动原位保持中，等待完成后接受新指令')
-            else: self.diag_label.configure(text='')
+            else:self.diag_label.configure(text=('微步模式：绝对角度、位置回中与旧式点动不可用。' if micro else
+                '固件版本尚未确认，旧位置控制暂不可用。' if not position else '')+
+                ('\n'+self._diagnostic_result if self._diagnostic_result else ''))
             observation = gimbal.get('observation')
             fresh = gimbal.get('observation_fresh',False)
             for axis, labels in enumerate(self.axis_labels):
@@ -216,5 +276,6 @@ class GimbalPage(Page):
             text='跟踪中｜误差 {:+.0f}/{:+.0f}px｜图像 {:.0f}ms｜更新 {}'.format(
                 ex,ey,info.get('age_ms',0),info.get('updates',0))
         else:
-            text=('往复扫描中' if (state.get('gimbal') or {}).get('search_active') else '等待人脸/准备续扫') if state['tracking'] else '已停止'
+            text=('往复扫描中' if (state.get('gimbal') or {}).get('search_active') else
+                  info.get('recovery_note') or '等待人脸') if state['tracking'] else '已停止'
         self.tracking_label.configure(text=text)

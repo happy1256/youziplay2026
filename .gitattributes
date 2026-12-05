@@ -1,0 +1,5 @@
+# Preserve source encoding; normalize text newlines in Git.
+* text=auto eol=lf
+*.sh text eol=lf
+system/usr/local/bin/* text eol=lf
+system/root/.vnc/xstartup text eol=lf

@@ -3,9 +3,10 @@ from __future__ import annotations
 
 import time
 import tkinter as tk
-from tkinter import ttk
+from tkinter import ttk,messagebox
 
 from .base import Page, PreviewRenderer
+from core.protocol import c30d
 
 
 class HomePage(Page):
@@ -22,6 +23,7 @@ class HomePage(Page):
         self._event_items = {}
         self._event_values = {}
         self._event_seq = 0
+        self._event_records = {}
 
         body = ttk.Frame(self)
         body.grid(row=0, column=0, sticky="nsew")
@@ -42,6 +44,7 @@ class HomePage(Page):
         )
         self.preview.place(relx=0.5, rely=0.5, anchor="center")
         self.preview_box.bind("<Configure>", self._on_preview_configure)
+        self.preview.bind('<Double-Button-1>',self.open_preview_detail)
         # 检测暂停角标（框过期时提示，避免框停在旧位置误导）
         self.badge = tk.Label(
             self.preview_box, text="", background="#7a1f1f", foreground="#ffffff", padx=6, pady=2
@@ -75,6 +78,7 @@ class HomePage(Page):
         ttk.Checkbutton(toggles, text="显示人脸框", variable=self.box_var, command=self.on_box_toggle).grid(row=0, column=1, padx=(0, 10))
         ttk.Checkbutton(toggles, text="显示姓名与相似度", variable=self.name_var, command=self.on_name_toggle).grid(row=0, column=2, padx=(0, 10))
         ttk.Checkbutton(toggles, text="只显示最大人脸", variable=self.largest_var, command=self.on_largest_toggle).grid(row=0, column=3)
+        ttk.Label(toggles,text='双击人脸框或识别记录可查看资料和照片',foreground='#555').grid(row=1,column=0,columnspan=4,sticky='w')
 
         right = ttk.Frame(body)
         right.grid(row=0, column=1, sticky="nsew")
@@ -103,7 +107,8 @@ class HomePage(Page):
 
         quick = ttk.LabelFrame(right, text="快捷操作", padding=8)
         quick.grid(row=1, column=0, sticky="ew", pady=(10, 0))
-        ttk.Button(quick, text="云台回中", command=self.app.control.center).grid(row=0, column=0, padx=4, pady=4, sticky="ew")
+        self.center_button=ttk.Button(quick,text='云台回中',command=self.center_gimbal)
+        self.center_button.grid(row=0,column=0,padx=4,pady=4,sticky='ew')
         ttk.Button(quick, text="住户采集", command=lambda: self.app.show_page("enroll")).grid(row=0, column=1, padx=4, pady=4, sticky="ew")
         ttk.Button(quick, text="打开设置", command=lambda: self.app.show_page("settings")).grid(row=0, column=2, padx=4, pady=4, sticky="ew")
 
@@ -125,6 +130,9 @@ class HomePage(Page):
         scroll = ttk.Scrollbar(events, orient="vertical", command=self.events_tree.yview)
         scroll.grid(row=0, column=1, sticky="ns")
         self.events_tree.configure(yscrollcommand=scroll.set)
+        self.events_tree.bind('<Double-Button-1>',self.open_event_detail)
+        self.events_tree.bind('<Return>',lambda event:self.open_event_detail())
+        ttk.Button(events,text='查看所选记录详情',command=self.open_event_detail).grid(row=1,column=0,columnspan=2,sticky='ew',pady=(5,0))
 
     # ---------- 生命周期 ----------
     def on_show(self) -> None:
@@ -149,9 +157,49 @@ class HomePage(Page):
     def _on_preview_configure(self, event) -> None:
         self.renderer.set_panel(event.width, event.height)
 
+    def open_event_detail(self,event=None):
+        if event is not None and hasattr(event,'y'):
+            item=self.events_tree.identify_row(event.y)
+            if not item:return
+            self.events_tree.selection_set(item);self.events_tree.focus(item)
+        selection=self.events_tree.selection()
+        if not selection:messagebox.showinfo('识别记录','请先选中一条记录');return
+        record=self._event_records.get(selection[0])
+        if not record or record.get('id') is None:
+            messagebox.showinfo('识别记录','记录尚未写入数据库，请稍后刷新');return
+        from .details import show_face_details
+        show_face_details(self.app,'event',record['id'])
+
+    def open_preview_detail(self,event):
+        renderer=self.renderer;plan=renderer.last_plan
+        if plan is None:return
+        entries=list(getattr(renderer,'_last_entries',[]))
+        if self.app.config.ui.only_largest_face and entries:
+            entries=[max(entries,key=lambda entry:entry.box[2]*entry.box[3])]
+        hits=[]
+        for entry in entries:
+            x,y,w,h=plan.map_box(entry.box)
+            if x<=event.x<=x+w and y<=event.y<=y+h:hits.append(entry)
+        if not hits:return
+        entry=min(hits,key=lambda face:face.box[2]*face.box[3])
+        from .details import show_face_details
+        if entry.is_owner and entry.owner_id:show_face_details(self.app,'owner',entry.owner_id)
+        elif getattr(entry,'stranger_id',''):show_face_details(self.app,'stranger',entry.stranger_id)
+        else:show_face_details(self.app,'live',dict(name=entry.name,score=entry.score,
+            status=getattr(entry,'status_text','身份尚未确认'),frame=renderer._last_frame,box=entry.box))
+
     # ---------- 操作 ----------
     def start_camera(self) -> None:
         self.app.camera.start()
+
+    def center_gimbal(self):
+        link=self.app.control.gimbal
+        if link is None or not link.ready():messagebox.showinfo('云台','请先连接云台');return
+        version=getattr(link,'firmware_version','')
+        if not c30d.supports_position_firmware(version):
+            messagebox.showinfo('云台','当前微步固件不支持位置回中' if c30d.is_microstep_firmware(version) else
+                '固件版本尚未确认，暂不发送位置回中指令');return
+        self.app.control.stop_tracking();self.app.control.center()
 
     def stop_camera(self) -> None:
         self.app.run_background("camera-stop", self.app.camera.stop, "关闭摄像头失败")
@@ -250,6 +298,11 @@ class HomePage(Page):
 
         snapshot = app.control.snapshot()
         gimbal = snapshot["gimbal"]
+        version=gimbal.get('firmware_version') if gimbal else None
+        self.center_button.configure(state='normal' if gimbal and gimbal.get('healthy') and
+            c30d.supports_position_firmware(version) else 'disabled',
+            text='回中（固件不支持）' if c30d.is_microstep_firmware(version) else
+                 '回中（待确认固件）' if gimbal and not c30d.supports_position_firmware(version) else '云台回中')
         if gimbal is None:
             self._set("gimbal", "未启动", False)
         else:
@@ -321,6 +374,7 @@ class HomePage(Page):
     def refresh_events(self) -> None:
         self._last_events = time.monotonic()
         rows = self.app.data.events(60)
+        if not hasattr(self,'_event_records'):self._event_records={}
         wanted = []
         for row in rows:
             def value(name, default=None):
@@ -346,13 +400,15 @@ class HomePage(Page):
             elif self._event_values.get(key) != values:
                 self.events_tree.item(iid, values=values)
             self._event_values[key] = values
+            self._event_records[iid]={name:value(name) for name in ('id','owner_id','stranger_id','name','kind','snap_path')}
             wanted.append(key)
 
         keep = set(wanted)
         for key in list(self._event_items):
             if key in keep:
                 continue
-            self.events_tree.delete(self._event_items.pop(key))
+            removed=self._event_items.pop(key);self.events_tree.delete(removed)
+            self._event_records.pop(removed,None)
             self._event_values.pop(key, None)
         for index, key in enumerate(wanted):
             self.events_tree.move(self._event_items[key], "", index)

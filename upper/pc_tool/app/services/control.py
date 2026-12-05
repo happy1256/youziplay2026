@@ -18,6 +18,7 @@ from links.gimbal_serial import GimbalLink, GimbalParams
 from core.protocol import c30d
 from core.scheduling import set_current_thread_nice
 from links.voice_v4 import VoiceLink
+from app.services.acceptance_evidence import AcceptanceEvidence
 
 
 class ControlService:
@@ -41,6 +42,7 @@ class ControlService:
         self._stop_delivered = False
         self._tracking_info = {}
         self._track_jitter_ms = deque(maxlen=300)
+        self.evidence = AcceptanceEvidence()
         self._auto_start_cancelled=False
         self._pan = 0.0
         self._tilt = 0.0
@@ -114,12 +116,15 @@ class ControlService:
                                 heartbeat_hz=cfg.heartbeat_hz, link_timeout_ms=cfg.link_timeout_ms,
                                 auto_scan=serial_cfg.gimbal_auto_scan,
                                 scan_hints=serial_cfg.gimbal_scan_hints,
-                                target_timeout=self.config.vision.detect_max_age_ms / 1000.0,
+                                # Display/recognition retention must never
+                                # widen the independent motion safety window.
+                                target_timeout=min(.250,self.config.vision.detect_max_age_ms / 1000.0),
                                 pan_pid=(cfg.visual_pan_kp,cfg.visual_pan_ki,cfg.visual_pan_kd),
                                  tilt_pid=(cfg.visual_tilt_kp,cfg.visual_tilt_ki,cfg.visual_tilt_kd),
                                  microstep_pulses=(cfg.micro_pan_pos_us,cfg.micro_pan_neg_us,
                                                    cfg.micro_tilt_pos_us,cfg.micro_tilt_neg_us),
                                  microstep_degrees=(cfg.microstep_deg,)*4),
+            evidence=self.evidence,
             callbacks=LinkCallbacks(on_state=lambda state: self._log("C30D 串口 " + state),
                                     on_error=self._on_link_error, on_frame=self._on_gimbal_frame))
         self.gimbal.start()
@@ -239,6 +244,8 @@ class ControlService:
         return True
 
     def stop_tracking(self) -> None:
+        requested_at=time.monotonic()
+        self.evidence.record('tracking_stop_requested',at=requested_at)
         self._auto_start_cancelled=True
         # Revoke publication before waiting for anything. The serial stop bypasses
         # the normal command queue and shares the writer's pose/write lock.
@@ -250,8 +257,7 @@ class ControlService:
                     link.tracking=False
                     if not self._stop_delivered:
                         stop=getattr(link,'stop_motion',None) or getattr(link,'release',None) or link.hold
-                        stop()
-                        self._stop_delivered=True
+                        self._stop_delivered=stop() is not False
                 self.clear_threat()
             thread=self._track_thread
             if thread is not None and thread is not threading.current_thread():
@@ -266,7 +272,10 @@ class ControlService:
             else:
                 self._track_thread=None
                 self._tracking_info={'valid':False,'stopped':True}
-        self._log("已停止人脸跟踪，已同步发送禁用帧（两轴停止脉冲）")
+        self.evidence.record('tracking_stop_returned',stop_wire_delivered=self._stop_delivered,
+            metrics={'stop_request_to_return_ms':(time.monotonic()-requested_at)*1000.})
+        self._log("已停止人脸跟踪，停止帧已写入串口，机械停稳需实测" if self._stop_delivered else
+                  "已撤销跟踪发布，停止帧未确认写入串口，保持下位机超时保护")
 
     def _finish_tracking_stop(self, thread) -> None:
         thread.join()
@@ -279,8 +288,8 @@ class ControlService:
     def _track_send(self,link,method,*args,**kwargs):
         with self._track_guard:
             if self._track_stop.is_set():return False
-            getattr(link,method)(*args,**kwargs)
-            return True
+            if method=='set_visual_error' and getattr(link,'motion_rearm_required',False):return False
+            return getattr(link,method)(*args,**kwargs) is not False
 
     def _stop_from_tracking_thread(self,link,warning):
         # Never take the lifecycle/join lock here: a UI stop may already hold
@@ -290,7 +299,7 @@ class ControlService:
             link.tracking=False
             if not self._stop_delivered:
                 stop=getattr(link,'stop_motion',None) or getattr(link,'release',None) or link.hold
-                stop();self._stop_delivered=True
+                self._stop_delivered=stop() is not False
             self._tracking_info={'valid':False,'stopped':True,'warning':warning}
         self._log(warning)
 
@@ -336,20 +345,21 @@ class ControlService:
         last_sample = None
         updates = 0
         period = 1.0 / max(1.0, cfg.tracking_hz)
-        max_age = self.config.vision.detect_max_age_ms / 1000.0
+        max_age = min(.250,self.config.vision.detect_max_age_ms / 1000.0)
         link = self.gimbal
         link.tracking = True
         previous_started = None
         def recover_target(usable):
             nonlocal search_requested
             phase=recovery.update(time.monotonic(),False,usable)
-            blocked=phase=='searching' and getattr(link,'firmware_version','')=='1.22'
+            blocked=phase=='searching' and not c30d.supports_search_firmware(getattr(link,'firmware_version',''))
             want_search=phase=='searching' and not blocked
             setter=getattr(link,'set_search',None)
             if setter and (want_search or search_requested):
                 self._track_send(link,'set_search',want_search)
             search_requested=bool(setter and want_search)
-            note=('当前1.22微步固件禁止机械搜索，保持停止' if blocked else
+            note=(('当前微步固件禁止机械搜索，保持停止' if c30d.is_microstep_firmware(getattr(link,'firmware_version','')) else
+                   '当前固件未确认支持机械搜索，保持停止') if blocked else
                   '等待下位机搜索回包' if want_search else
                   '丢失目标，原地等待1秒' if phase=='waiting' else
                   '搜索已超时，保持停止' if phase=='search_timeout' else '视觉不可用，保持停止')
@@ -358,6 +368,9 @@ class ControlService:
         try:
             while not self._track_stop.is_set():
                 started = time.monotonic()
+                if getattr(link,'motion_rearm_required',False):
+                    self._stop_from_tracking_thread(link,'链路重连或下位机复位，本轮跟踪已撤销，请手动重新开始')
+                    break
                 if previous_started is not None:
                     self._track_jitter_ms.append(abs((started-previous_started)-period)*1000.)
                 previous_started=started
@@ -365,17 +378,21 @@ class ControlService:
                 detections, detection_age = [], 0.0
                 detected_source_at = None
                 sample_id = None
+                source_trace = {}
                 source_shape = frame.shape[:2] if frame is not None else (0,0)
                 if frame is not None and camera_age < max_age and link.ready():
                     try:
                         if getattr(vision, "analyzer_running", False):
+                            trace_reader=getattr(vision,'latest_tracking_trace_sample',None)
                             sample_reader=getattr(vision,'latest_tracking_sample',None)
-                            if callable(sample_reader):
+                            if callable(trace_reader):
+                                detections,age_ms,stale,sample_id,source_shape,source_trace=trace_reader()
+                            elif callable(sample_reader):
                                 detections,age_ms,stale,sample_id,source_shape=sample_reader()
                             else:
                                 detections, age_ms, stale = vision.latest_detections()
                             detection_age = age_ms / 1000.0
-                            detected_source_at = time.monotonic() - detection_age
+                            detected_source_at = source_trace.get('source_at') or time.monotonic()-detection_age
                             if stale:
                                 detections = []
                         else:
@@ -388,6 +405,14 @@ class ControlService:
                 if detections and remaining_age > 0 and min(source_shape)>0:
                     if sample_id is None or sample_id!=last_sample:
                         last_sample=sample_id
+                        self.evidence.record('vision_sample_for_control',
+                            source_id=sample_id,source_at=detected_source_at,
+                            capture_id=source_trace.get('capture_id'),
+                            detection_completed_at=source_trace.get('detection_completed_at'),
+                            geometry_published_at=source_trace.get('geometry_published_at'),
+                            identity_completed_at=source_trace.get('identity_completed_at'),
+                            identity_samples=source_trace.get('identity_samples',[]),
+                            detected_faces=len(detections))
                         target=selector.choose(detections,time.monotonic(),source_shape)
                         if target is not None:
                             cx, cy = smoother.update(target)
@@ -403,11 +428,16 @@ class ControlService:
                             # A moving person can temporarily increase image error.
                             # Record this as telemetry rather than stopping tracking.
                             growing_error=divergence.update(error_x,error_y)
-                            self._track_send(link,'set_visual_error',ex, ey, valid=True, confidence=100,
+                            accepted=self._track_send(link,'set_visual_error',ex, ey, valid=True, confidence=100,
                                                   max_age=remaining_age,
-                                                  source_at=detected_source_at,source_id=sample_id)
+                                                  source_at=detected_source_at,source_id=sample_id,
+                                                  source_evidence=source_trace)
+                            self.evidence.record('control_publish_attempt',source_id=sample_id,
+                                geometry_id=getattr(target,'geometry_id',0),
+                                target_box=tuple(target.box),face_center=(face_x,face_y),
+                                error_px=(ex,ey),accepted=accepted)
                             updates+=1
-                            self._tracking_info={'valid':True,'error_px':(ex,ey),
+                            self._tracking_info={'valid':accepted,'error_px':(ex,ey),
                                                  'growing_error':growing_error,
                                                  'face_center':(face_x, face_y),
                                                  'target_point':(cfg.target_x, cfg.target_y),
@@ -441,7 +471,8 @@ class ControlService:
                     self._tracking_info.update(recover_target(usable))
                 pose = link.pose()
                 self._pan, self._tilt = pose["pan"], pose["tilt"]
-                self._track_stop.wait(max(0.0, period - (time.monotonic() - started)))
+                # A slow observer/read must still yield; no catch-up burst.
+                self._track_stop.wait(max(.005, period - (time.monotonic() - started)))
         finally:
             link.tracking = False
 
@@ -472,7 +503,11 @@ class ControlService:
             "tilt": self._tilt,
             "errors": 0,
             "last_voice_rx": self._last_voice_rx,
+            "stop_wire_delivered":self._stop_delivered,
         }
+
+    def evidence_snapshot(self,limit=120,after_id=0):
+        return self.evidence.snapshot(limit=limit,after_id=after_id)
 
     # ---------- 内部 ----------
     def _log(self, message: str) -> None:

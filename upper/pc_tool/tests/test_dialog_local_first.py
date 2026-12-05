@@ -173,6 +173,12 @@ class CompactLocalPromptTest(unittest.TestCase):
         self.cfg=Config();self.cfg.base_dir=Path(self.tmp.name)
         self.cfg.llm.api_enabled=True;self.cfg.llm.api_fallback_local=False
         self.cfg.llm.system_prompt=' 自定义系统提示：你叫小杨，按用户语言回答。\n不得编造事实。 '
+        # Explicit legacy budgets keep this test about configurable limits;
+        # deployment defaults now enable thinking and carry a longer context.
+        self.cfg.llm.local_thinking=False
+        self.cfg.llm.local_max_chars=20;self.cfg.llm.local_max_tokens=32
+        self.cfg.llm.local_max_sentences=1
+        self.cfg.llm.local_history_turns=1;self.cfg.llm.local_history_max_chars=64
         self.client=LocalAIClient(self.cfg);self.client._api_key=lambda:'synthetic-test-key'
         self.requests=[]
 
@@ -212,7 +218,7 @@ class CompactLocalPromptTest(unittest.TestCase):
         self.assertLessEqual(sum(len(x['content']) for x in history),64)
         self.assertTrue(all(x['content'].startswith('2') for x in history))
         self.assertEqual(messages[-1]['content'],current)
-        self.assertEqual(self.client.history[:-2],original[-4:])
+        self.assertEqual(self.client.history[:-2],original)
         self.assertEqual(self.client.last_metrics['local_history_messages'],2)
 
     def test_history_and_local_output_budgets_can_be_configured_independently(self):

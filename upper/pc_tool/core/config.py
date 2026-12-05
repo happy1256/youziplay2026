@@ -2,13 +2,17 @@
 from __future__ import annotations
 
 import json
+import os
+import tempfile
 import re
+import threading
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 DEFAULT_CONFIG_NAME = "config.json"
 ALLOWED_BAUD = (9600, 19200, 38400, 57600, 115200, 230400, 460800, 921600)
+CONFIG_WRITE_LOCK=threading.RLock()
 
 # 旧版（扁平）配置里仍然有意义的键 -> 新位置
 LEGACY_KEYS: Dict[str, Tuple[str, str]] = {
@@ -368,6 +372,7 @@ class LlmConfig:
     system_prompt: str = ""
     # DeepSeek API is opt-in; credentials are never stored in this JSON.
     api_enabled: bool = False
+    api_only: bool = False  # Deployed/factory configs pin this robot to DeepSeek.
     api_endpoint: str = "https://api.deepseek.com/chat/completions"
     api_model: str = "deepseek-flash"
     api_key_env: str = "DEEPSEEK_API_KEY"
@@ -376,15 +381,25 @@ class LlmConfig:
     api_allow_images: bool = False
     api_fallback_local: bool = True
     api_thinking: bool = True
+    # Keep explicit thinking available; deployed voice mode uses it for complex requests.
+    api_auto_thinking: bool = False
+    business_tools_enabled: bool = False
+    qwen_preprocess_enabled: bool = False
+    qwen_preprocess_endpoint: str = 'http://127.0.0.1:8081'
     api_reasoning_effort: str = 'low'
     api_max_tokens: int = 2048
     auto_api_questions: bool = False
     local_fallback_api: bool = True
-    local_timeout_seconds: float = 15.0
-    local_max_chars: int = 20
-    local_max_tokens: int = 32
-    local_history_turns: int = 1
-    local_history_max_chars: int = 64
+    local_timeout_seconds: float = 20.0
+    local_thinking: bool = True
+    local_thinking_budget: int = 32
+    local_max_chars: int = 40
+    local_max_sentences: int = 2
+    local_max_tokens: int = 160
+    local_history_turns: int = 3
+    local_history_max_chars: int = 384
+    history_turns: int = 8
+    api_history_max_chars: int = 1600
     stream_asr: bool = True
     preset_file: str = 'dialog_presets.json'
     mood_path: str = "data/dialog-mood.json"
@@ -393,7 +408,8 @@ class LlmConfig:
     timeout: float = 60.0
     max_tokens: int = 160
     # 说话就自动开录、静音 N 秒后结束一句话
-    vad_silence_ms: int = 900
+    # 说完后尽快提交；500ms 能保留自然停顿，同时比默认900ms少约400ms等待。
+    vad_silence_ms: int = 500
     # 识别到内容就交给模型思考，不需要点按钮
     auto_think: bool = True
 
@@ -404,15 +420,19 @@ class LlmConfig:
             raise ConfigError("API 超时应在5～120秒")
         if not 3 <= self.local_timeout_seconds <= 60:
             raise ConfigError("本地模型超时应在3～60秒")
-        for value,low,high in ((self.local_max_chars,10,50),(self.local_max_tokens,8,160),
-                               (self.local_history_turns,0,3),(self.local_history_max_chars,0,256)):
+        for value,low,high in ((self.local_max_chars,10,50),(self.local_max_tokens,8,512),
+                               (self.local_history_turns,0,8),(self.local_history_max_chars,0,2048),
+                               (self.local_max_sentences,1,3),(self.history_turns,1,16),
+                               (self.api_history_max_chars,64,8192),(self.local_thinking_budget,0,128)):
             if type(value) is not int or not low<=value<=high:
                 raise ConfigError('本地对话输出或历史预算超出范围')
+        if self.local_thinking and not self.api_only and self.local_max_tokens < self.local_thinking_budget+32:
+            raise ConfigError('本地token预算需要为思考后的最终回答预留至少32个token')
         if self.api_reasoning_effort not in ('low','high','max'):
             raise ConfigError('DeepSeek思考强度应为low/high/max')
         if type(self.api_max_tokens) is not int or not 512<=self.api_max_tokens<=16384:
             raise ConfigError('DeepSeek token预算应在512～16384')
-        for value in (self.api_thinking,self.auto_api_questions,self.local_fallback_api,
+        for value in (self.business_tools_enabled,self.qwen_preprocess_enabled,self.api_thinking,self.api_auto_thinking,self.api_only,self.local_thinking,self.auto_api_questions,self.local_fallback_api,
                       self.stream_asr,self.require_wake_word):
             if type(value) is not bool:raise ConfigError('对话开关必须为true/false')
         if self.api_key_env and not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', self.api_key_env):
@@ -452,6 +472,10 @@ class TtsConfig:
     interrupt: bool = True
     piper_endpoint: str = "http://127.0.0.1:8179"
     piper_length_scale: float = 1.25
+    piper_voice: str = 'auto'
+    piper_speaker_id: int = 0
+    recognition_hints_enabled: bool = False
+    recognition_hint_interval_seconds: float = 120.
     rvc_enabled: bool = True
     rvc_endpoint: str = "http://127.0.0.1:8180"
     thinking_audio_path: str = "models/rvc/thinking-naxida.wav"
@@ -465,8 +489,15 @@ class TtsConfig:
             raise ConfigError("tts.volume 应在 0~200")
         if not (8 <= self.max_chars <= 1000):
             raise ConfigError("tts.max_chars 应在 8~1000")
-        if not (0.75 <= self.piper_length_scale <= 2.5):
-            raise ConfigError("tts.piper_length_scale 应在 0.75~2.5")
+        if not (0.5 <= self.piper_length_scale <= 2.5):
+            raise ConfigError("tts.piper_length_scale 应在 0.5~2.5")
+        if (not isinstance(self.piper_voice,str) or not self.piper_voice or len(self.piper_voice)>200
+                or self.piper_voice in ('.','..') or any(c in self.piper_voice for c in ('/','\\','\0'))):
+            raise ConfigError('请选择有效的Piper音色名称')
+        if type(self.piper_speaker_id) is not int or not 0<=self.piper_speaker_id<=10000:
+            raise ConfigError('Piper说话人编号应在0～10000')
+        if type(self.recognition_hints_enabled) is not bool:raise ConfigError('语音识别提示开关必须为布尔值')
+        if not 60<=self.recognition_hint_interval_seconds<=3600:raise ConfigError('识别语音提示间隔应为60～3600秒')
 
 
 @dataclass
@@ -511,8 +542,11 @@ class StorageConfig:
     output_dir: str = "data"
     log_dir: str = "logs"
     retention_days: int = 30
+    attendance_demo_mode: bool = False
 
     def validate(self) -> None:
+        if type(self.attendance_demo_mode) is not bool:
+            raise ConfigError("storage.attendance_demo_mode 应为布尔值")
         if not self.output_dir.strip():
             raise ConfigError("storage.output_dir 为空")
         if not (7 <= self.retention_days <= 365):
@@ -582,11 +616,21 @@ class Config:
         }
 
     def save(self, path: Optional[Path] = None) -> Path:
+        with CONFIG_WRITE_LOCK:return self._save(path)
+
+    def _save(self, path: Optional[Path] = None) -> Path:
         target = Path(path or self.path or DEFAULT_CONFIG_NAME)
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(
-            json.dumps(self.to_dict(), ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-        )
+        temporary=None
+        try:
+            with tempfile.NamedTemporaryFile(mode='w',encoding='utf-8',dir=target.parent,
+                    prefix=target.name+'.save-',suffix='.tmp',delete=False) as output:
+                temporary=Path(output.name)
+                output.write(json.dumps(self.to_dict(),ensure_ascii=False,indent=2)+'\n')
+                output.flush();os.fsync(output.fileno())
+            os.replace(temporary,target);temporary=None
+        finally:
+            if temporary is not None:temporary.unlink(missing_ok=True)
         self.path = target
         return target
 
@@ -653,6 +697,9 @@ def _migrate(raw: Dict[str, Any]) -> Dict[str, Any]:
     """旧扁平配置 -> 新分 section；多余键忽略，缺失键回填默认。"""
     if not isinstance(raw, dict):
         raise ConfigError("config.json 顶层必须是对象")
+    if isinstance(raw.get('storage'),dict) and 'attendance_demo_mode' in raw['storage']:
+        if type(raw['storage']['attendance_demo_mode']) is not bool:
+            raise ConfigError('storage.attendance_demo_mode 必须使用 JSON true 或 false')
     sections = {name: dict(raw.get(name) or {}) for name in
                 ("serial", "camera", "vision", "gimbal", "llm", "tts", "ui", "storage") if isinstance(raw.get(name), dict)}
     defaults = {

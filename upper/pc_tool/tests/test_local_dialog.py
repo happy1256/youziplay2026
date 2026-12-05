@@ -55,7 +55,8 @@ class TestEndpoints(unittest.TestCase):
         self.assertEqual(result,'你好，Hello。')
         self.assertEqual(tokens,['你好','你好，Hello。'])
         payload=json.loads(self.requests[-1][1])
-        self.assertFalse(payload['chat_template_kwargs']['enable_thinking'])
+        self.assertTrue(payload['chat_template_kwargs']['enable_thinking'])
+        self.assertEqual(payload['reasoning_budget_tokens'],32)
         self.assertIn('data:image/jpeg;base64,',payload['messages'][-1]['content'][1]['image_url']['url'])
         self.assertNotIn('image_url',json.dumps(self.client.history))
 

@@ -120,7 +120,7 @@ class GuardApp:
         applog.setup(config.log_dir())  # 幂等：直接构造 GuardApp（测试/嵌入式启动）时也能拿到文件日志
         self.logger = applog.get_logger("guard.app")
         self.root = tk.Tk()
-        self.root.title(APP_TITLE)
+        self.root.title(APP_TITLE + (' · 演示模式' if getattr(config.storage,'attendance_demo_mode',False) else ' · 正式模式'))
         self.root.geometry("%dx%d" % (config.ui.window_width, config.ui.window_height))
         self.root.minsize(960, 640)
         self.root.protocol("WM_DELETE_WINDOW", self.close)
@@ -134,6 +134,9 @@ class GuardApp:
         self._current = None
         self._errors = 0
         self._closing = False
+        self._restart_requested = False
+        self._attendance_mode_pending = False
+        self._api_configured = None
         self._lag_ms = 0.0
         self._lag_samples = deque(maxlen=600)
         self._face_age_samples = deque(maxlen=600)
@@ -175,7 +178,7 @@ class GuardApp:
             timeout=config.llm.timeout,
             max_tokens=config.llm.max_tokens,
             on_log=self.log,
-            enabled=config.llm.enabled,
+            enabled=config.llm.enabled and not getattr(config.llm,'api_only',False),
             endpoint=config.llm.endpoint,
             model=config.llm.model,
         )
@@ -191,6 +194,8 @@ class GuardApp:
             interrupt=config.tts.interrupt,
             piper_endpoint=config.tts.piper_endpoint,
             piper_length_scale=config.tts.piper_length_scale,
+            piper_voice=config.tts.piper_voice,
+            piper_speaker_id=config.tts.piper_speaker_id,
             rvc_enabled=config.tts.rvc_enabled,
             rvc_endpoint=config.tts.rvc_endpoint,
         )
@@ -203,6 +208,8 @@ class GuardApp:
             engine=config.tts.engine,
             espeak_voice=config.tts.voice,
             espeak_speed=config.tts.speed,
+            piper_voice=config.tts.piper_voice,
+            piper_speaker_id=config.tts.piper_speaker_id,
         )
         try:
             import json as _json
@@ -217,7 +224,19 @@ class GuardApp:
             self._alert_pairs = []
 
         from app.services.local_dialog import ConversationService
+        from app.services.attendance import AttendanceRepository,AttendanceService
+        if getattr(config.storage,'attendance_demo_mode',False):
+            from app.services.demo_attendance import prepare_demo_repository
+            attendance_repo=prepare_demo_repository(self.data.store.path,
+                config.output_dir()/'demo/attendance_demo.db',config.output_dir()/'exports/attendance-demo')
+        else:
+            attendance_repo=AttendanceRepository(self.data.store.path,config.output_dir()/'exports/attendance')
+            attendance_repo.mode='formal'
+        self.attendance=AttendanceService(attendance_repo,self.vision,self._on_error)
         self.dialog = ConversationService(self)
+        self.run_background('competition-api-status',self._refresh_api_status)
+        from app.services.recognition_hints import RecognitionHints
+        self.recognition_hints=RecognitionHints(self)
         self.safety = DisabledSafety("等待基础服务就绪")
         self._build_layout()
         # A small permanent pump keeps cross-thread UI callbacks below one
@@ -255,6 +274,7 @@ class GuardApp:
             button = ttk.Button(nav, text=cls.title, width=10, command=lambda key=cls.__name__: self.show_page(key))
             button.pack(side="left", padx=3)
             self.nav_buttons[cls.__name__] = button
+        ttk.Button(nav,text='开机检查',command=self.open_competition_health).pack(side='right',padx=4)
 
         self.container = ttk.Frame(self.root)
         self.container.pack(side="top", fill="both", expand=True)
@@ -284,9 +304,12 @@ class GuardApp:
         self.show_page(PAGE_CLASSES[0].__name__)
 
     def show_page(self, key: str) -> None:
+        aliases={cls.__name__.replace('Page','').lower():cls.__name__ for cls in PAGE_CLASSES}
+        aliases.update({cls.title:cls.__name__ for cls in PAGE_CLASSES})
+        key=aliases.get(key,key)
         page_cls = next((cls for cls in PAGE_CLASSES if cls.__name__ == key), None)
         if page_cls is None:
-            return
+            self.log('未找到页面：'+str(key));return False
         if self._current is not None:
             try:
                 self._current.on_hide()
@@ -300,6 +323,7 @@ class GuardApp:
         page.pack(fill="both", expand=True)
         page.on_show()
         self._current = page
+        return True
 
     # ---------- 服务 ----------
     def _start_services(self) -> None:
@@ -310,6 +334,8 @@ class GuardApp:
         self.control.start()
         self.camera.start()
         self.data.start()   # 数据库读放到后台线程，UI 线程不碰 SQLite
+        if hasattr(self,'attendance'):self.attendance.start()
+        if hasattr(self,'recognition_hints'):self.recognition_hints.start()
         self._start_recognition_writer()
         # Detection events are persisted by a bounded writer, never by the
         # geometry/identity worker itself.
@@ -376,6 +402,11 @@ class GuardApp:
 
         def warm() -> None:
             set_current_thread_nice(8)
+            # Base vision/audio is ready; warm one current voice before the alert batch.
+            warmer=getattr(self.tts,'warm_current_voice',None)
+            if warmer:warmer(lambda:self._closing)
+            preprocessor=getattr(self.dialog,'preprocessor',None)
+            if preprocessor is not None:preprocessor.start()
             for class_id, phrase in self._alert_pairs:
                 if self._closing:
                     return
@@ -444,8 +475,10 @@ class GuardApp:
             # 大模型 / 播报：配置变了几秒内生效，不需要重启界面
             self.llm.apply_config(self.config.llm)
             self.tts.apply_config(self.config.tts)
+            self.alerts.apply_config(self.config.tts)
             self.dialog.cancel()
             self.dialog.listen(self.config.llm.voice_enabled)
+            self._refresh_api_status()
             self.log("配置已热应用（摄像头 / 云台链路 / 语音链路 / 大模型 / 播报）")
         self.run_background("apply-config", apply, "应用配置失败")
 
@@ -658,6 +691,71 @@ class GuardApp:
         values=sorted(self._lag_samples)
         return values[min(len(values)-1,int(len(values)*.95))] if values else 0.0
 
+    def competition_snapshot(self):
+        from app.services.competition_health import health_snapshot
+        return health_snapshot(self)
+
+    def _refresh_api_status(self):
+        try:self._api_configured=bool(self.dialog.client.api_ready())
+        except Exception:self._api_configured=False
+
+    def open_competition_health(self):
+        win=tk.Toplevel(self.root);win.title('开机检查与比赛状态');win.geometry('850x420')
+        rows=ttk.Treeview(win,columns=('item','state','detail'),show='headings',height=11)
+        for name,label,width in [('item','检查项',140),('state','状态',110),('detail','说明',550)]:
+            rows.heading(name,text=label);rows.column(name,width=width)
+        rows.pack(fill='both',expand=True,padx=8,pady=8)
+        note=ttk.Label(win,text='',wraplength=820);note.pack(fill='x',padx=8,pady=6)
+        def refresh():
+            if not win.winfo_exists():return
+            result=self.competition_snapshot()
+            for item in result['checks']:
+                values=(item['item'],item['status'],item['detail'])
+                if rows.exists(item['key']):rows.item(item['key'],values=values)
+                else:rows.insert('','end',iid=item['key'],values=values)
+            note.configure(text=result['mode_note'])
+            win.after(1000,refresh)
+        refresh()
+
+    def request_attendance_mode(self,enabled):
+        """Persist a mode, stop safely, then replace this process after cleanup."""
+        if type(enabled) is not bool:raise ValueError('模式应为布尔值')
+        if self._closing or self._attendance_mode_pending:return False
+        if enabled==bool(getattr(self.config.storage,'attendance_demo_mode',False)):return True
+        self._attendance_mode_pending=True
+        def change():
+            previous=self.config.storage.attendance_demo_mode
+            try:
+                with self._background_lock:
+                    busy=any(name.startswith('attendance-') and name not in
+                        ('attendance-mode','attendance-ui-refresh','attendance-group-load') and worker.is_alive()
+                        for name,worker in self._background.items())
+                if busy:raise ValueError('考勤写入仍在进行，请完成后再切换模式')
+                active,_=self.attendance.repository.active()
+                if active:raise ValueError('请先结束进行中的考勤，再切换模式')
+                self.control.stop_tracking()
+                self.dialog.cancel()
+                from core.config import CONFIG_WRITE_LOCK
+                with CONFIG_WRITE_LOCK:
+                    self.config.storage.attendance_demo_mode=enabled
+                    try:self.config.save()
+                    except Exception:
+                        self.config.storage.attendance_demo_mode=previous
+                        raise
+                def restart():
+                    self._restart_requested=True
+                    self.close()
+                if not self.post(restart,critical=True):
+                    with CONFIG_WRITE_LOCK:
+                        self.config.storage.attendance_demo_mode=previous;self.config.save()
+                    raise RuntimeError('界面退出中，模式切换已撤销')
+            except Exception:
+                self._attendance_mode_pending=False
+                raise
+        if not self.run_background('attendance-mode',change,'切换考勤模式失败'):
+            self._attendance_mode_pending=False;return False
+        return True
+
     def _status_set(self, key: str, text: str, color=None) -> None:
         """只在内容变化时 configure：VNC 下每次 configure 都是一次 X 往返。"""
         signature = (text, color)
@@ -717,10 +815,15 @@ class GuardApp:
             renderer=getattr(page,"renderer",None)
             tracking_info=snapshot.get("tracking_info") or {}
             self._perf_mirror.publish({
-                "schema":1,"updated_monotonic":now,"startup_phase":self._startup_phase,
+                "schema":1,"updated_monotonic":now,"startup_phase":self._startup_phase,"process_id":os.getpid(),
                 "ui_lag_ms":lag_ms,"ui_lag_p95_ms":self.lag_p95(),
+                "ui_lag_p50_ms":sorted(self._lag_samples)[len(self._lag_samples)//2] if self._lag_samples else None,
+                "ui_lag_samples":len(self._lag_samples),
                 "face_age_ms":face_age if face_valid else None,
                 "face_age_p95_ms":face_p95,"face_age_samples":len(face_values),
+                "face_age_p50_ms":face_values[len(face_values)//2] if face_values else None,
+                "face_time_kind":"software_capture_completed_monotonic",
+                "face_age_sampling":"latest_result_age_sampled_1Hz",
                 "face_result_valid":face_valid,"face_stale":face_stale,
                 "camera":camera,"vision":vision_stats,
                 "safety":self.safety.status() if self.safety else {"stage":"disabled"},
@@ -733,6 +836,8 @@ class GuardApp:
                 "control_loop_jitter_p95_ms":tracking_info.get("loop_jitter_p95_ms",0.),
                 "tracking":bool(snapshot.get("tracking")),"ui_callbacks_dropped":self._ui_callbacks_dropped,
                 "recognition_events_dropped":self._recognition_dropped,"threads":threads,
+                "attendance_mode":getattr(self.attendance.repository,'mode','formal'),
+                "health":self.competition_snapshot(),
             })
             self._status_set(
                 "perf",
@@ -749,10 +854,15 @@ class GuardApp:
         if self._closing:
             return
         self._closing = True
+        # Revoke motion before waiting for audio, model or camera cleanup.
+        try:self.control.stop_tracking()
+        except Exception:pass
         acceptance=getattr(self,'_acceptance_control',None)
         if acceptance is not None:acceptance.close()
         if hasattr(self, "safety"): self.safety.close()
         self.log("正在退出：停止对话、收音与链路")
+        if hasattr(self,'recognition_hints'):self.recognition_hints.stop()
+        if hasattr(self,'attendance'):self.attendance.stop()
         self.dialog.stop()
         self.audio.stop()
         self.tts.shutdown()
@@ -897,6 +1007,14 @@ def main(argv=None) -> int:
         start_web_server(config, app.camera, app.control, args.web,app=app)
         app.log("浏览器界面：http://0.0.0.0:%d/" % args.web)
     app.run()
+    if getattr(app,'_restart_requested',False):
+        # exec closes the CLOEXEC instance-lock descriptor. No second GUI is
+        # spawned while the old camera/serial owner is still alive.
+        argv=[sys.executable,str(Path(__file__).resolve()),'--config',str(config.path.resolve())]
+        if args.display:argv+=['--display',args.display]
+        if args.web:argv+=['--web',str(args.web)]
+        if args.dry_run:argv+=['--dry-run']
+        os.execv(sys.executable,argv)
     return 0
 
 

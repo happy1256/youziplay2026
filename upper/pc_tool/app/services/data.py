@@ -36,6 +36,10 @@ class DataFacade:
         self._owners: List[object] = []
         self._vectors: List[tuple] = []
         self._strangers: List[dict] = []
+        self._stranger_summaries = []
+        self._cache_revision = 0
+        self._request_revision = 0
+        self._wake = threading.Event()
         self._dirty = True
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
@@ -63,6 +67,7 @@ class DataFacade:
 
     def stop(self) -> None:
         self._stop.set()
+        self._wake.set()
         if self._thread and self._thread.is_alive():
             self._thread.join(timeout=2.0)
         self._thread = None
@@ -73,12 +78,13 @@ class DataFacade:
         while not self._stop.is_set():
             if self._dirty:
                 self._reload()
-            self._stop.wait(POLL_INTERVAL)
+            self._wake.wait(POLL_INTERVAL);self._wake.clear()
 
     def _reload(self) -> None:
         import time
 
         started = time.perf_counter()
+        with self._lock:request_revision=self._request_revision
         try:
             events = self.store.recent_events(200)
             owners = self.store.owner_records()
@@ -86,22 +92,42 @@ class DataFacade:
             vectors = self.store.load_owners()
             # 陌生人档案：识别线程用它把"同一个人的多次抓拍"并成一条
             strangers = self.store.stranger_records(200)
+            summaries = self.store.stranger_summaries(200)
         except Exception as exc:
             self.poll_failures += 1
             self._on_error("数据库查询失败：%s" % exc)
-            self._dirty = False
+            with self._lock:self._dirty=True
             return
         with self._lock:
             self._events = events
             self._owners = owners
             self._vectors = vectors
             self._strangers = strangers
-            self._dirty = False
+            self._stranger_summaries = summaries
+            self._dirty = self._request_revision!=request_revision
+            self._cache_revision += 1
+            if self._dirty:self._wake.set()
         self.last_poll_ms = (time.perf_counter() - started) * 1000.0
 
     def refresh(self) -> None:
         """写操作后调用：让后台线程尽快刷新缓存（UI 线程不做 IO）。"""
-        self._dirty = True
+        with self._lock:
+            self._request_revision+=1;self._dirty=True
+        self._wake.set()
+
+    @property
+    def cache_revision(self):
+        with self._lock:return self._cache_revision
+
+    def management_snapshot(self,limit=200):
+        with self._lock:
+            return dict(owners=list(self._owners),events=list(self._events[:limit]),
+                        strangers=list(self._stranger_summaries[:limit]),revision=self._cache_revision)
+
+    def face_detail(self,kind,identifier):
+        """Read-only details; the viewer calls this only from its worker."""
+        from .face_details import FaceDetailsService
+        return FaceDetailsService(self.store.path,self.root).load(kind,identifier)
 
     # ---------- 读（UI 线程安全：只读内存） ----------
     def events(self, limit: int = 60) -> List[object]:
@@ -124,7 +150,7 @@ class DataFacade:
 
     def stranger_summaries(self, limit: int = 200) -> List[object]:
         """按人聚合的陌生人列表（界面用；走后台线程读，失败返回空表）。"""
-        return self._guard(lambda: self.store.stranger_summaries(limit), [])
+        with self._lock:return list(self._stranger_summaries[:limit])
 
     def recent_events(self, limit: int = 200) -> List[object]:
         return self.events(limit)
@@ -351,7 +377,7 @@ class DataFacade:
     def add_stranger(self, stranger_id, vector, paths=(), description="", prompt="",
                      descriptor="") -> bool:
         """为"确认过的陌生人"建档（此后同一人的抓拍只累加 hits）。"""
-        return bool(
+        ok=bool(
             self._guard(
                 lambda: (
                     self.store.add_stranger(stranger_id, vector, paths, description, prompt,
@@ -361,8 +387,12 @@ class DataFacade:
                 False,
             )
         )
+        if ok:self.refresh()
+        return ok
 
     def touch_stranger(self, stranger_id, face_path=None, score=0.0) -> bool:
-        return bool(
+        ok=bool(
             self._guard(lambda: (self.store.touch_stranger(stranger_id, face_path, score), True)[1], False)
         )
+        if ok:self.refresh()
+        return ok

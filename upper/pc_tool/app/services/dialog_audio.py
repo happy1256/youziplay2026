@@ -1,5 +1,6 @@
 """Small fixed replies cached in the existing configured voice; no playback channel."""
 import hashlib,json,re,threading
+from contextlib import nullcontext
 from pathlib import Path
 from .conversation_policy import clean_tts_output
 
@@ -18,6 +19,23 @@ def preset_key(text):
     if value in ('你是谁','你叫什么','你叫什么名字','你的名字是什么'):return 'identity_zh'
     return None
 
+
+def load_presets(config):
+    """Use the existing user-authored phrases in both text and voice paths."""
+    phrases=dict(DEFAULT_PRESETS)
+    source=config.root_dir()/getattr(config.llm,'preset_file','dialog_presets.json')
+    if source.is_file():
+        try:
+            values=json.loads(source.read_text(encoding='utf-8'))
+            if isinstance(values,dict):
+                for key,value in values.items():
+                    if key in phrases and isinstance(value,str) and 0<len(value.strip())<=80:
+                        phrases[key]=value.strip()
+        except (OSError,ValueError):pass
+    return {key:clean_tts_output(value,config.llm.regular_max_chars,
+        3 if key.startswith('thinking_') else 1) for key,value in phrases.items()}
+
+
 class DialogAudioCache:
     def __init__(self,config,speaker):
         self.config=config;self.speaker=speaker;self._lock=threading.Lock()
@@ -25,23 +43,15 @@ class DialogAudioCache:
         self.reload()
 
     def reload(self):
-        self.phrases=dict(DEFAULT_PRESETS)
-        source=self.config.root_dir()/getattr(self.config.llm,'preset_file','dialog_presets.json')
-        if source.is_file():
-            try:
-                values=json.loads(source.read_text(encoding='utf-8'))
-                for key,value in values.items():
-                    if key in self.phrases and isinstance(value,str) and 0<len(value.strip())<=80:self.phrases[key]=value.strip()
-            except (OSError,ValueError):pass
-        for key,value in self.phrases.items():
-            self.phrases[key]=clean_tts_output(value,self.config.llm.regular_max_chars,3 if key.startswith('thinking_') else 1)
+        self.phrases=load_presets(self.config)
 
     def phrase(self,key):self.reload();return self.phrases[key]
 
     def path(self,key):
         speaker=self.speaker
         fingerprint=[self.phrases[key]]+[getattr(speaker,name,None) for name in
-            ('engine','voice','speed','volume','piper_endpoint','piper_length_scale','rvc_enabled','rvc_endpoint')]
+            ('engine','voice','speed','volume','piper_endpoint','piper_length_scale',
+             'piper_voice','piper_speaker_id','rvc_enabled','rvc_endpoint')]
         sha=hashlib.sha256(json.dumps(fingerprint,ensure_ascii=False).encode()).hexdigest()[:24]
         return self.directory/(key+'-'+sha+'.wav')
 
@@ -51,17 +61,24 @@ class DialogAudioCache:
 
     def enqueue(self,key):
         self.reload()
-        path=self.cached(key)
-        if path is not None and self.speaker.enqueue_file(path):return True
-        return bool(self.speaker.enqueue(self.phrases[key]))
+        # Guard cache lookup and enqueue with the speaker's configuration lock.
+        # QueuedSpeaker uses RLock, so a voice change cannot slip between them.
+        with getattr(self.speaker,'_lock',nullcontext()):
+            path=self.cached(key)
+            if path is not None and self.speaker.enqueue_file(path):return True
+            return bool(self.speaker.enqueue(self.phrases[key]))
 
     def ensure(self,key):
         self.reload()
-        path=self.path(key)
-        if self.cached(key):return path
-        revision=self.speaker._revision
+        with getattr(self.speaker,'_lock',nullcontext()):
+            path=self.path(key)
+            if self.cached(key):return path
+            revision=self.speaker._revision
+            phrase=self.phrases[key]
         # Rendering uses the SAME voice pipeline, including optional RVC.
-        audio=self.speaker._synthesize(self.phrases[key],revision)
+        audio=self.speaker._synthesize(phrase,revision)
+        if revision!=self.speaker._revision or self.path(key)!=path:
+            raise RuntimeError('音色或语速已切换，本次旧配置预热已取消')
         if not audio.startswith(b'RIFF') or len(audio)<1000:raise RuntimeError('预设语音合成无效')
         self.directory.mkdir(parents=True,exist_ok=True)
         with self._lock:
@@ -69,15 +86,28 @@ class DialogAudioCache:
         return path
 
     def warm(self,stopped=lambda:False):
-        for key in ('thinking_zh','wake_zh','hello_zh','thinking_en','hello_en','thanks_zh','bye_zh','identity_zh'):
-            if stopped():break
-            # Do not put an entire batch ahead of a user's real answer.
-            while self.speaker.busy and not stopped():
-                import time
-                time.sleep(.05)
-            if stopped():break
-            try:self.ensure(key)
-            except Exception:pass
+        # A persisted phrase cache does not warm a newly restarted Piper
+        # process. Warm the selected live voice once, not eight phrases/voices
+        # ahead of the first real question. All output stays on the one speaker.
+        import time
+        while self.speaker.busy and not stopped():time.sleep(.05)
+        if stopped():return
+        revision=self.speaker._revision
+        warm=getattr(self.speaker,'warm_current_voice',None)
+        if callable(warm):
+            try:
+                future=warm(stopped=stopped)
+                if future is None:return
+                while not future.done():
+                    if stopped():future.cancel();return
+                    time.sleep(.05)
+                if not future.result():return
+            except Exception:return
+        if stopped() or self.speaker._revision!=revision or self.speaker.busy:return
+        # In normal operation this copies the just-warmed, memory-cached WAV
+        # into the existing small preset cache without another model request.
+        try:self.ensure('wake_zh')
+        except Exception:pass
 
 
 class SpeechChunks:

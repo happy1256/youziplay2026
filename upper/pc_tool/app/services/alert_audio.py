@@ -3,9 +3,9 @@
 Why cache: espeak/piper synthesis has latency; when a knife is detected we must
 speak *immediately*. So the alert phrases are synthesised to WAV once and cached
 on disk, then played with ``speaker.enqueue_file(path)`` for near-zero latency.
-Only when the text changes (hash mismatch) is the WAV regenerated.
+Text, voice, speaker, endpoint and speed are all included in the cache key.
 
-- Cache dir: ``<root>/alerts/class_<id>.wav`` + ``manifest.json``
+- Cache dir: ``<root>/alerts/class_<id>-<fingerprint>.wav`` + ``manifest.json``
 - Synthesis prefers the local piper service (``/synthesize``), falls back to
   ``espeak-ng -w``.
 - Thread-safe: one lock guards the manifest.
@@ -23,6 +23,7 @@ import tempfile
 import threading
 import time
 import urllib.request
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Dict, Optional
 
@@ -41,6 +42,8 @@ class AlertAudioCache:
         engine: str = "piper",
         espeak_voice: str = "cmn",
         espeak_speed: int = 165,
+        piper_voice: str = "auto",
+        piper_speaker_id: int = 0,
     ) -> None:
         self.dir = Path(root) / "alerts"
         self.dir.mkdir(parents=True, exist_ok=True)
@@ -51,9 +54,37 @@ class AlertAudioCache:
         self.engine = engine or "piper"
         self.espeak_voice = espeak_voice or "cmn"
         self.espeak_speed = int(espeak_speed)
-        self._lock = threading.Lock()
+        self.piper_voice = str(piper_voice or "auto").strip() or "auto"
+        self.piper_speaker_id = int(piper_speaker_id)
+        self._lock = threading.RLock()
+        self._revision = 0
         self._manifest: Dict[str, dict] = self._load()
         self.phrases: Dict[int, str] = {}
+
+    def apply_config(self, cfg) -> None:
+        """Update settings only; rendering/prewarming belongs on a worker."""
+        with self._lock:
+            previous = self._settings()
+            self.endpoint = (getattr(cfg, "piper_endpoint", self.endpoint) or "").rstrip("/")
+            self.length_scale = float(getattr(cfg, "piper_length_scale", self.length_scale))
+            self.volume = max(.05, min(1., float(getattr(cfg, "volume", self.volume*100.))/100.))
+            self.engine = getattr(cfg, "engine", self.engine) or "piper"
+            self.espeak_voice = getattr(cfg, "voice", self.espeak_voice) or "cmn"
+            self.espeak_speed = int(getattr(cfg, "speed", self.espeak_speed))
+            self.piper_voice = str(getattr(cfg, "piper_voice", self.piper_voice) or "auto").strip() or "auto"
+            self.piper_speaker_id = int(getattr(cfg, "piper_speaker_id", self.piper_speaker_id))
+            if previous != self._settings():self._revision += 1
+
+    def _settings(self):
+        return dict(engine=self.engine, endpoint=self.endpoint,
+                    length_scale=self.length_scale, volume=self.volume,
+                    piper_voice=self.piper_voice, piper_speaker_id=self.piper_speaker_id,
+                    espeak_voice=self.espeak_voice, espeak_speed=self.espeak_speed)
+
+    @staticmethod
+    def _digest(text, settings):
+        return hashlib.sha256(json.dumps([text.strip(), settings],
+            sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()[:24]
 
     def set_phrases(self, mapping: Dict[int, str]) -> None:
         """Live phrase map so text edits take effect without restarting the worker."""
@@ -77,27 +108,37 @@ class AlertAudioCache:
         except Exception:
             pass
 
-    def path_for(self, class_id: int) -> Path:
-        return self.dir / ("class_%s.wav" % int(class_id))
+    def path_for(self, class_id: int, digest=None) -> Path:
+        if digest is None:
+            with self._lock:
+                text = self.phrases.get(int(class_id), self._manifest.get(str(int(class_id)), {}).get("text", ""))
+                digest = self._digest(text, self._settings())
+        return self.dir / ("class_%s-%s.wav" % (int(class_id), digest))
 
     # ------------------------------------------------------------ synth
     def _synth(self, text: str) -> bytes:
-        if self.engine == "piper" and self.endpoint:
+        with self._lock:settings = self._settings()
+        if settings["engine"] == "piper" and settings["endpoint"]:
             try:
                 payload = json.dumps({
                     "text": text, "language": "zh",
-                    "length_scale": self.length_scale, "volume": self.volume,
+                    "length_scale": settings["length_scale"], "volume": settings["volume"],
+                    "voice": settings["piper_voice"], "speaker_id": settings["piper_speaker_id"],
                 }).encode("utf-8")
                 req = urllib.request.Request(
-                    self.endpoint + "/synthesize", data=payload,
+                    settings["endpoint"] + "/synthesize", data=payload,
                     headers={"Content-Type": "application/json"},
                 )
                 with urllib.request.urlopen(req, timeout=25) as resp:
                     audio = resp.read()
                 if audio.startswith(b"RIFF") and len(audio) > 1000:
                     return audio
+                raise RuntimeError("Piper returned an invalid WAV")
             except Exception:
-                pass  # fall back to espeak
+                # An explicit voice choice must never be replaced silently.
+                if settings["piper_voice"] != "auto":raise
+        elif settings["engine"] == "piper" and settings["piper_voice"] != "auto":
+            raise RuntimeError("Piper endpoint is missing for the selected voice")
 
         exe = shutil.which("espeak-ng") or shutil.which("espeak")
         if not exe:
@@ -107,7 +148,8 @@ class AlertAudioCache:
             with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
                 tmp_path = tmp.name
             subprocess.run(
-                [exe, "-v", self.espeak_voice, "-s", str(self.espeak_speed),
+                [exe, "-v", "cmn" if settings["engine"] == "piper" else settings["espeak_voice"],
+                 "-s", str(settings["espeak_speed"]),
                  "-w", tmp_path, text],
                 check=True, timeout=20,
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -130,43 +172,62 @@ class AlertAudioCache:
         if not text:
             return None
         key = str(int(class_id))
-        # Cache key includes synth params (engine/length_scale/volume) so a speed change invalidates it.
-        digest = "%s|%s|%.3f|%.3f" % (_text_hash(text), self.engine, self.length_scale, self.volume)
-        path = self.path_for(class_id)
         with self._lock:
+            settings = self._settings()
+            revision = self._revision
+            digest = self._digest(text, settings)
+            path = self.path_for(class_id, digest)
             entry = self._manifest.get(key)
             if (entry and entry.get("hash") == digest
                     and path.is_file() and path.stat().st_size > 1000):
                 return path
         audio = self._synth(text)          # synth outside lock: don't block other classes
         with self._lock:
-            path.write_bytes(audio)
+            if revision != self._revision or settings != self._settings():
+                return None  # Old in-flight audio cannot fill the new voice cache.
+            # Fingerprinted paths also protect an already queued old utterance
+            # from being overwritten by a different voice/speed for this class.
+            with tempfile.NamedTemporaryFile(dir=self.dir, suffix=".tmp", delete=False) as stream:
+                stream.write(audio)
+                temporary = Path(stream.name)
+            temporary.replace(path)
             self._manifest[key] = {
                 "text": text, "hash": digest, "file": path.name,
-                "engine": self.engine, "updated": time.time(),
+                "engine": settings["engine"], "settings": settings, "updated": time.time(),
             }
             self._save()
         return path
 
     def play(self, speaker, class_id: int, text: str) -> bool:
         """Play cached file first; fall back to live synthesis on failure."""
+        with self._lock:
+            revision = self._revision
+            settings = self._settings()
+        speaker_revision = getattr(speaker, "_revision", None)
         path = None
         try:
             path = self.ensure(class_id, text)
         except Exception:
             path = None
-        if path is not None:
+        with self._lock:
+            if revision != self._revision or settings != self._settings():return False
+        with getattr(speaker, "_lock", nullcontext()):
+            if speaker_revision != getattr(speaker, "_revision", None):return False
+            # The speaker and independent alert pipeline may be applied in two
+            # consecutive steps. During that gap, use its current live pipeline.
+            matching = all(getattr(speaker, name, value) == value for name, value in (
+                ("piper_voice",settings["piper_voice"]),("piper_speaker_id",settings["piper_speaker_id"]),
+                ("piper_endpoint",settings["endpoint"]),("piper_length_scale",settings["length_scale"]),
+                ("engine",settings["engine"]),("volume",settings["volume"]*100.)))
+            if path is not None and matching:
+                try:
+                    if hasattr(speaker,'enqueue_alert'):return bool(speaker.enqueue_alert(path=path))
+                    if speaker.enqueue_file(path):return True
+                except Exception:pass
             try:
-                if hasattr(speaker,'enqueue_alert'):return bool(speaker.enqueue_alert(path=path))
-                if speaker.enqueue_file(path):
-                    return True
-            except Exception:
-                pass
-        try:
-            if hasattr(speaker,'enqueue_alert'):return bool(speaker.enqueue_alert(text=text))
-            return bool(speaker.enqueue(text))
-        except Exception:
-            return False
+                if hasattr(speaker,'enqueue_alert'):return bool(speaker.enqueue_alert(text=text))
+                return bool(speaker.enqueue(text))
+            except Exception:return False
 
     def regenerate(self, mapping: Dict[int, str]) -> Dict[int, Optional[str]]:
         """Batch regenerate (used by the settings page 'save and regenerate')."""

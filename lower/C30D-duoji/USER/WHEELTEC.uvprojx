@@ -595,6 +595,11 @@
               <FileType>1</FileType>
               <FilePath>..\BALANCE\gimbal.c</FilePath>
             </File>
+            <File>
+              <FileName>micro_rate.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\BALANCE\micro_rate.c</FilePath>
+            </File>
           </Files>
         </Group>
       </Groups>

@@ -133,7 +133,7 @@ class LlmClient:
     # ---------- 配置 ----------
     def apply_config(self, cfg) -> None:
         """设置页保存后热更新（不清历史对话）。"""
-        self.enabled = bool(getattr(cfg, "enabled", True))
+        self.enabled = bool(getattr(cfg, "enabled", True) and not getattr(cfg,'api_only',False))
         self.system_prompt = (getattr(cfg, "system_prompt", "") or DEFAULT_SYSTEM_PROMPT)
         self.timeout = float(getattr(cfg, "timeout", self.timeout))
         self.max_tokens = int(getattr(cfg, "max_tokens", self.max_tokens))

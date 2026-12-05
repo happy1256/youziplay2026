@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import threading
 import time
+import hashlib
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -230,6 +231,9 @@ class VisionService:
         self._tracking_seq = 0
         self._tracking_shape = (0,0)
         self._tracking_frame = None
+        self._tracking_capture_id = None
+        self._tracking_detected_at = None
+        self._tracking_published_at = None
         self._identity_cache = {}
         from app.services.face_tracks import FaceTracks
         self._face_tracks = FaceTracks(max_age=1.0)
@@ -499,7 +503,8 @@ class VisionService:
             # Publish geometry immediately; identity matching must not delay
             # steering or make an old exposure appear newly captured.
             geometry = [copy(entry) for entry in entries]
-            self._publish_tracking(geometry, frame.shape[:2], source_at,frame=frame)
+            self._publish_tracking(geometry, frame.shape[:2], source_at,frame=frame,
+                                   frame_id=exposure_id, detected_at=now)
             self._publish_landmarks(detections if getattr(self,'_dense',None) is not None else [],
                                     frame.shape[:2], source_at, exposure_id)
             self._offer_identity(frame, entries, detections, now, source_at,frame_id=exposure_id)
@@ -835,7 +840,7 @@ class VisionService:
             cache=getattr(self,'_identity_cache',{})
             for entry in entries:
                 if getattr(entry,'geometry_id',0):
-                    cache[entry.geometry_id]=(self._source_at,copy(entry))
+                    cache[entry.geometry_id]=(self._source_at,copy(entry),self._published_at)
             now=time.monotonic()
             self._identity_cache={key:value for key,value in cache.items() if now-value[0]<=.75}
 
@@ -849,13 +854,16 @@ class VisionService:
         stale = age > limit
         return ([] if stale else entries), age, stale
 
-    def _publish_tracking(self, entries, shape, source_at,frame=None):
+    def _publish_tracking(self, entries, shape, source_at,frame=None,frame_id=None,detected_at=None):
         with self._entry_lock:
             self._tracking_entries=list(entries)
             self._tracking_at=source_at
             self._tracking_shape=(int(shape[0]),int(shape[1]))
             self._tracking_seq+=1
             self._tracking_frame=frame
+            self._tracking_capture_id=frame_id
+            self._tracking_detected_at=detected_at
+            self._tracking_published_at=time.monotonic()
 
     def latest_preview_sample(self):
         """Fresh geometry + same-exposure image; identity never delays a box.
@@ -888,6 +896,43 @@ class VisionService:
         age=(time.monotonic()-stamp)*1000. if stamp else float('inf')
         stale=age>self.cfg.detect_max_age_ms
         return ([] if stale else entries),age,stale,seq,shape
+
+    def latest_tracking_trace_sample(self):
+        """The existing geometry sample and its timing metadata, under one lock.
+
+        Captures are stamped after software read completion. Cached identity is
+        joined only by geometry ID; its own source/completion times stay visible.
+        No face vectors, phone numbers or resident names enter timing evidence.
+        """
+        with self._entry_lock:
+            now=time.monotonic()
+            entries=list(self._tracking_entries)
+            stamp=self._tracking_at
+            seq=self._tracking_seq
+            shape=self._tracking_shape
+            trace={'source_id':seq,'capture_id':self._tracking_capture_id,
+                   'source_at':stamp or None,
+                   'capture_timestamp_kind':'software_capture_completion',
+                   'detection_completed_at':self._tracking_detected_at,
+                   'geometry_published_at':self._tracking_published_at,
+                   'identity_completed_at':self._published_at or None,
+                   'identity_samples':[]}
+            for entry in entries:
+                cached=self._identity_cache.get(getattr(entry,'geometry_id',0))
+                identity=cached[1] if cached and 0<=now-cached[0]<=.75 else None
+                owner_id=str(getattr(identity,'owner_id','') or '')
+                trace['identity_samples'].append({
+                    'geometry_id':getattr(entry,'geometry_id',0),
+                    'source_at':cached[0] if identity else None,
+                    'completed_at':cached[2] if identity and len(cached)>2 else None,
+                    'owner_ref':hashlib.sha256(owner_id.encode('utf-8')).hexdigest()[:16]
+                                if identity and identity.is_owner and owner_id else None,
+                    'state':str(getattr(identity,'dense_state','pending')),
+                    'is_owner':bool(identity and identity.is_owner),
+                    'score':float(identity.score) if identity else None})
+        age=(now-stamp)*1000. if stamp else float('inf')
+        stale=age>self.cfg.detect_max_age_ms
+        return ([] if stale else entries),age,stale,seq,shape,trace
 
     def _publish_landmarks(self, samples, shape, source_at, frame_id):
         # Read-only landmark consumers share the existing detection result.

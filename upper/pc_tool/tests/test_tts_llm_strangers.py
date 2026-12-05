@@ -241,6 +241,7 @@ class DataFacadeStrangerTest(unittest.TestCase):
             vector = np.ones(512, np.float32) / np.sqrt(512)
             self.assertTrue(facade.add_stranger("S1", vector, descriptor="hog64x8-v3"))
             self.assertTrue(facade.touch_stranger("S1", "x.jpg", 0.5))
+            facade._reload()  # UI-facing summaries are deliberately background-cached.
             summaries = facade.stranger_summaries()
             self.assertEqual(len(summaries), 1)
             self.assertEqual(int(summaries[0]["hits"]), 2)

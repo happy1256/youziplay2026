@@ -1,0 +1,10 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=安保巡查机器人
+Comment=打开安保巡查、分组考勤与语音界面
+Exec=/usr/local/bin/duojianbaoweishi-open
+Icon=/usr/local/share/icons/duojianbaoweishi.svg
+Terminal=false
+StartupNotify=false
+Categories=Utility;

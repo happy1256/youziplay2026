@@ -1,5 +1,6 @@
 #include "system.h"
 #include "cam_comm.h"
+#include "micro_rate.h"
 
 /*================= 云台全局对象 =================*/
 /* [0]=PC6/TIM8_CH1 水平轴   [1]=PB14/TIM8_CH2N 俯仰轴(互补输出) */
@@ -96,12 +97,11 @@ static float s_vis_kd_set[GIMBAL_AXIS_NUM] = {GIMBAL_VIS_KD_BASE,GIMBAL_VIS_KD_B
 #define GIMBAL_MICRO_WAIT     4
 static u8 s_micro_state[GIMBAL_AXIS_NUM];
 static s8 s_micro_dir[GIMBAL_AXIS_NUM];
-static s8 s_micro_last_dir[GIMBAL_AXIS_NUM];
 static u8 s_micro_authorized_seq[GIMBAL_AXIS_NUM];
-static u8 s_micro_barrier_seq[GIMBAL_AXIS_NUM];
-static u8 s_micro_last_step_seq[GIMBAL_AXIS_NUM];
-static u8 s_micro_consecutive[GIMBAL_AXIS_NUM];
 static int s_micro_pwm[GIMBAL_AXIS_NUM];
+static MicroRate s_micro_rate[GIMBAL_AXIS_NUM];
+static u8 s_micro_sample_seq[GIMBAL_AXIS_NUM];
+static float s_micro_sample_sent_deg[GIMBAL_AXIS_NUM];
 static u32 s_micro_epoch_seen=0;
 static volatile u8 s_micro_abort_request=0;
 /* Direction index 0=negative logical error, 1=positive logical error. */
@@ -142,11 +142,11 @@ static void Gimbal_Microstep_Reset_State(void)
     for(i=0;i<GIMBAL_AXIS_NUM;i++)
     {
         s_micro_state[i]=GIMBAL_MICRO_IDLE;
-        s_micro_dir[i]=s_micro_last_dir[i]=0;
+        s_micro_dir[i]=0;
         s_micro_authorized_seq[i]=seq;
-        s_micro_barrier_seq[i]=seq;
-        s_micro_last_step_seq[i]=seq;
-        s_micro_consecutive[i]=0;
+        MicroRate_Abort(&s_micro_rate[i],seq,s_micro_epoch_seen);
+        s_micro_sample_seq[i]=seq;
+        s_micro_sample_sent_deg[i]=0.0f;
         s_micro_pwm[i]=g_axis[i].center_us;
     }
     s_micro_abort_request=0;
@@ -791,118 +791,129 @@ void Gimbal_Microstep_Set_Config(u8 slot,u16 pulse_us,u16 step_cdeg)
     s_micro_abort_request=1;
 }
 
-static u8 Gimbal_Microstep_Frame_Gap(float demand,float magnitude)
-{
-    if(magnitude>=GIMBAL_MICRO_MID_DEG || demand>=3.0f)
-        return GIMBAL_MICRO_FAR_FRAME_GAP;
-    if(magnitude>=GIMBAL_MICRO_NEAR_DEG || demand>=1.0f)
-        return GIMBAL_MICRO_MID_FRAME_GAP;
-    return GIMBAL_MICRO_NEAR_FRAME_GAP;
-}
-
-/* Advance only on TIM8 update epochs.  With CCR preload this sequence is:
- * ARMED --queue pulse--> PULSE --queue neutral while pulse is active-->
- * NEUTRAL --neutral is now physical--> WAIT.  WAIT requires a visual frame
- * newer than the neutral boundary, so old camera errors cannot form a queue. */
+/* 1.24: the reference state machine keeps the old 1.22 authorization
+ * clock. It grants a non-accumulating quota of 1..3; real PWM still follows
+ * ARMED -> PULSE -> NEUTRAL -> WAIT on the same 50Hz epochs. */
 static void Gimbal_Microstep_Update(void)
 {
     u8 i,seq=s_vis_seq;
-    u32 epoch=Servo_PWM_Epoch();
+    u32 now=GIMBAL_NOW_MS(),epoch=Servo_PWM_Epoch();
     u32 elapsed=epoch-s_micro_epoch_seen;
     u8 control_ok=(g_gimbal_mode==GIMBAL_MODE_TRACK && s_vis_mode &&
                    s_vis_valid && g_track_enable &&
-                   GIMBAL_NOW_MS()-s_vis_rx_ms<=GIMBAL_VIS_VALID_TIMEOUT_MS);
-
+                   now-s_vis_rx_ms<=GIMBAL_VIS_VALID_TIMEOUT_MS);
     if(s_micro_abort_request || !control_ok)
     {
         Gimbal_Microstep_Reset_State();
         return;
     }
-
-    if(elapsed)
+    for(i=0;i<GIMBAL_AXIS_NUM;i++)
     {
-        for(i=0;i<GIMBAL_AXIS_NUM;i++)
+        GimbalAxis *a=&g_axis[i];
+        MicroRateInput input;
+        float predicted,remaining,next_step,age_s;
+        u8 di;
+        s8 dir;
+        int eligible;
+        if(s_micro_sample_seq[i]!=seq)
         {
-            GimbalAxis *a=&g_axis[i];
-            if(elapsed>1U)
+            s_micro_sample_seq[i]=seq;
+            s_micro_sample_sent_deg[i]=0.0f;
+        }
+        age_s=(now-s_vis_rx_ms+GIMBAL_MICRO_PREDICT_MS)*0.001f;
+        predicted=s_vis_err_deg[i]+s_vis_err_speed_deg_s[i]*age_s;
+        di=predicted>0.0f?1U:0U;
+        input.epoch=epoch;
+        input.age_ms=now-s_vis_rx_ms;
+        input.seq=seq;
+        input.control_ok=control_ok;
+        input.axis_active=s_vis_axis_active[i];
+        input.calibrated=(s_micro_pulse_us[i][di]!=0U && s_micro_step_cdeg[i][di]!=0U);
+        input.error_deg=s_vis_err_deg[i];
+        input.error_speed_dps=s_vis_err_speed_deg_s[i];
+        input.demand_dps=s_vis_rate[i];
+        /* The reference clock must run even while the actual axis is busy. */
+        eligible=MicroRate_Update(&s_micro_rate[i],&input);
+        if(elapsed>1U || !eligible)
+        {
+            s_micro_rate[i].credits=0;
+            s_micro_state[i]=GIMBAL_MICRO_WAIT;
+            s_micro_pwm[i]=a->center_us;
+            continue;
+        }
+
+        if(elapsed)
+        {
+            if(s_micro_state[i]==GIMBAL_MICRO_PULSE)
             {
-                /* A delayed task must drop the step, never stretch it. */
-                s_micro_state[i]=GIMBAL_MICRO_WAIT;
-                s_micro_pwm[i]=a->center_us;
-                s_micro_barrier_seq[i]=seq;
-                s_micro_consecutive[i]=0;
-                continue;
-            }
-            if(s_micro_state[i]==GIMBAL_MICRO_ARMED)
-            {
-                u8 di=(s_micro_dir[i]>0) ? 1U : 0U;
-                int offset=(int)s_micro_pulse_us[i][di]*a->dir*s_micro_dir[i];
-                s_micro_pwm[i]=Gimbal_Limiti(a->center_us+offset,a->min_us,a->max_us);
-                s_micro_state[i]=GIMBAL_MICRO_PULSE;
-            }
-            else if(s_micro_state[i]==GIMBAL_MICRO_PULSE)
-            {
-                u8 di=(s_micro_dir[i]>0) ? 1U : 0U;
-                float step=s_micro_step_cdeg[i][di]*0.01f*s_micro_dir[i];
-                /* The queued offset has just become physical for this epoch. */
+                float step;
+                di=s_micro_dir[i]>0?1U:0U;
+                step=s_micro_step_cdeg[i][di]*0.01f*s_micro_dir[i];
+                /* Preloaded pulse has become physical at this epoch. Account
+                 * for its known step once before deciding on another one. */
                 a->traj_deg=Gimbal_Limitf(a->traj_deg+step,a->deg_min,a->deg_max);
                 a->cmd_deg=a->traj_deg;
                 a->traj_us=a->traj_deg*a->us_per_deg;
                 a->vel_us=0.0f;
+                if(s_micro_authorized_seq[i]==seq)s_micro_sample_sent_deg[i]+=step;
                 s_micro_pwm[i]=a->center_us;
                 s_micro_state[i]=GIMBAL_MICRO_NEUTRAL;
-                s_micro_last_dir[i]=s_micro_dir[i];
-                s_micro_last_step_seq[i]=s_micro_authorized_seq[i];
-                if(s_micro_consecutive[i]<255U) s_micro_consecutive[i]++;
             }
             else if(s_micro_state[i]==GIMBAL_MICRO_NEUTRAL)
             {
                 s_micro_pwm[i]=a->center_us;
                 s_micro_state[i]=GIMBAL_MICRO_WAIT;
-                s_micro_barrier_seq[i]=seq;
             }
         }
-        s_micro_epoch_seen=epoch;
-    }
 
-    for(i=0;i<GIMBAL_AXIS_NUM;i++)
-    {
-        float e,predicted,age_s,demand,mag;
-        u8 di,gap,delta,fresh;
-        s8 dir;
-        u16 pulse;
-        if(s_micro_state[i]!=GIMBAL_MICRO_IDLE && s_micro_state[i]!=GIMBAL_MICRO_WAIT)
+        remaining=predicted-s_micro_sample_sent_deg[i];
+        dir=remaining>0.0f?1:-1;
+        di=dir>0?1U:0U;
+        next_step=s_micro_step_cdeg[i][di]*0.01f;
+        /* New direction/quality overrides an old armed plan. A repeated frame
+         * may spend another quota only if the delivered steps did not
+         * already reach/cross center. Never queue an estimated crossing. */
+        if(fabsf(remaining)<=GIMBAL_VIS_STOP_DEG ||
+           remaining*s_vis_err_deg[i]<=0.0f ||
+           s_micro_pulse_us[i][di]==0U || next_step<=0.0f ||
+           (fabsf(s_micro_sample_sent_deg[i])>0.0f && fabsf(remaining)<next_step) ||
+           (s_micro_state[i]==GIMBAL_MICRO_ARMED && s_micro_dir[i]!=dir))
+        {
+            s_micro_rate[i].credits=0;
+            s_micro_pwm[i]=a->center_us;
+            s_micro_state[i]=GIMBAL_MICRO_WAIT;
             continue;
-        fresh=(s_micro_state[i]==GIMBAL_MICRO_IDLE)
-              ? (seq!=s_micro_authorized_seq[i])
-              : (seq!=s_micro_barrier_seq[i]);
-        if(!fresh || !s_vis_axis_active[i]) continue;
-
-        e=s_vis_err_deg[i];
-        age_s=(GIMBAL_NOW_MS()-s_vis_rx_ms+GIMBAL_MICRO_PREDICT_MS)*0.001f;
-        predicted=e+s_vis_err_speed_deg_s[i]*age_s;
-        /* Do not fire a pulse that the measured motion predicts will cross or
-         * already enter the stop band before it can affect the next frame. */
-        if(fabsf(predicted)<=GIMBAL_VIS_STOP_DEG || predicted*e<=0.0f) continue;
-        dir=(predicted>0.0f) ? 1 : -1;
-        di=(dir>0) ? 1U : 0U;
-        pulse=s_micro_pulse_us[i][di];
-        if(pulse==0U || s_micro_step_cdeg[i][di]==0U) continue;
-
-        demand=fabsf(s_vis_rate[i]);
-        mag=fabsf(predicted);
-        gap=Gimbal_Microstep_Frame_Gap(demand,mag);
-        delta=(u8)(seq-s_micro_last_step_seq[i]);
-        if(delta<gap) continue;
-        if(s_micro_last_dir[i]!=0 && s_micro_last_dir[i]!=dir)
-            s_micro_consecutive[i]=0; /* A physical neutral period already elapsed. */
-        if(s_micro_consecutive[i]>=GIMBAL_MICRO_MAX_CONSECUTIVE && delta<2U)
-            continue;
-
-        s_micro_dir[i]=dir;
-        s_micro_authorized_seq[i]=seq;
-        s_micro_state[i]=GIMBAL_MICRO_ARMED;
+        }
+        if(elapsed && s_micro_state[i]==GIMBAL_MICRO_ARMED)
+        {
+            if(s_micro_authorized_seq[i]!=seq)
+            {
+                /* The single already-spent authorization may be rebound to
+                 * newer geometry, but it must consume this exposure's slot.
+                 * Do not mint another reference authorization or PWM pulse. */
+                if(s_micro_rate[i].used_count>=s_micro_rate[i].frame_limit)
+                {
+                    s_micro_state[i]=GIMBAL_MICRO_WAIT;
+                    s_micro_pwm[i]=a->center_us;
+                    continue;
+                }
+                s_micro_rate[i].used_count++;
+            }
+            int offset=(int)s_micro_pulse_us[i][di]*a->dir*dir;
+            s_micro_dir[i]=dir;
+            s_micro_authorized_seq[i]=seq;
+            s_micro_pwm[i]=Gimbal_Limiti(a->center_us+offset,a->min_us,a->max_us);
+            s_micro_state[i]=GIMBAL_MICRO_PULSE;
+        }
+        if((s_micro_state[i]==GIMBAL_MICRO_IDLE || s_micro_state[i]==GIMBAL_MICRO_WAIT) &&
+           MicroRate_Take(&s_micro_rate[i],seq))
+        {
+            s_micro_dir[i]=dir;
+            s_micro_authorized_seq[i]=seq;
+            s_micro_state[i]=GIMBAL_MICRO_ARMED;
+        }
     }
+    s_micro_epoch_seen=epoch;
 }
 
 /* Camera error -> bounded angular velocity PID. D uses the derivative of

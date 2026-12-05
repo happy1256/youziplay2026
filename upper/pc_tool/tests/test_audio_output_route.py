@@ -1,4 +1,4 @@
-import io,struct,types,unittest,wave
+import io,struct,types,unittest,wave,threading
 from pathlib import Path
 from unittest.mock import patch
 from app.services.tts_local import QueuedSpeaker
@@ -37,6 +37,7 @@ class AudioFormatTest(unittest.TestCase):
 class ExplicitWakeTest(unittest.TestCase):
     def service(self):
         service=object.__new__(ConversationService);service._awake_until=0;service.values={}
+        service._lock=threading.RLock();service._wake_hold=False
         service.app=types.SimpleNamespace(config=types.SimpleNamespace(llm=types.SimpleNamespace(enabled=True,
             wake_window_seconds=45,wake_phrases='你好小杨'),tts=types.SimpleNamespace(enabled=True)),start_audio=lambda:True)
         service.voice_cache=types.SimpleNamespace(enqueue=lambda key:True)
@@ -52,3 +53,19 @@ class ExplicitWakeTest(unittest.TestCase):
         service=self.service();service.listen(True)
         self.assertFalse(service._wake('普通环境声音')[0])
         self.assertTrue(service._wake('你好小杨')[0])
+
+    def test_microphone_failure_does_not_claim_listening_or_wake(self):
+        service=self.service();service.app.start_audio=lambda:False
+        self.assertFalse(service.listen(True,activate=True))
+        self.assertFalse(service.values['listening'])
+        self.assertIn('麦克风启动失败',service.values['error'])
+        self.assertEqual(service._awake_until,0)
+
+    def test_recording_busy_or_microphone_failed_has_actionable_error(self):
+        service=self.service();service.snapshot=lambda:{'stage':'生成回复'}
+        self.assertFalse(service.record_once())
+        self.assertIn('停止回复',service.values['error'])
+        service.snapshot=lambda:{'stage':'待命'};service.app.start_audio=lambda:False
+        self.assertFalse(service.record_once())
+        self.assertEqual(service.values['stage'],'错误')
+        self.assertIn('未开始录音',service.values['error'])

@@ -105,6 +105,40 @@ HELLO_LINE_RE = re.compile(
 )
 
 
+def parse_firmware_version(version) -> Optional[Tuple[int,int,int]]:
+    """Parse numeric firmware versions without floating-point comparisons.
+
+    Unknown or malformed versions do not grant motion capabilities. The wire
+    normally publishes ``1.23``; optional v-prefixes and patch versions also
+    occur in diagnostic handshakes.
+    """
+    if not isinstance(version,str) or len(version)>64:return None
+    match=re.fullmatch(r'[vV]?([0-9]+)\.([0-9]+)(?:\.([0-9]+))?',version.strip())
+    if match is None:return None
+    try:return tuple(int(part or 0) for part in match.groups())
+    except ValueError:return None
+
+
+def firmware_at_least(version,major: int,minor: int,patch: int=0) -> bool:
+    parsed=parse_firmware_version(version)
+    return parsed is not None and parsed>=(major,minor,patch)
+
+
+def is_microstep_firmware(version) -> bool:
+    """All firmware from 1.22 onward uses frame-gated continuous-servo control."""
+    return firmware_at_least(version,1,22)
+
+
+def supports_position_firmware(version) -> bool:
+    parsed=parse_firmware_version(version)
+    return parsed is not None and (1,0,0)<=parsed<(1,22,0)
+
+
+def supports_search_firmware(version) -> bool:
+    parsed=parse_firmware_version(version)
+    return parsed is not None and (1,12,0)<=parsed<(1,22,0)
+
+
 @dataclass(frozen=True)
 class HelloInfo:
     """握手回包：固件名 + 版本 + 能力位 + 协议名。"""

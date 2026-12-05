@@ -82,7 +82,7 @@ class TrackingHomeTest(unittest.TestCase):
         vision._attach_identities=identity
         # Exercise the geometry-before-handoff ordering without starting the
         # independent identity worker used by the production service.
-        vision._offer_identity=lambda *args:identity()
+        vision._offer_identity=lambda *args,**kwargs:identity()
         vision._record_events=lambda *a:None
         vision._analyze_loop()
 

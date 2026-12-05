@@ -11,6 +11,7 @@ import socket
 import tempfile
 import threading
 import time
+from datetime import datetime
 import urllib.request
 import uuid
 import wave
@@ -19,24 +20,85 @@ from urllib.parse import urlparse
 from .conversation_policy import (CONSTRAINT_TEMPLATE, MoodStore, normalize_input,
                                   clean_tts_output, needs_thinking, compact_local_rules,
                                   bounded_local_history, reject_echo)
-from .dialog_routing import preferred_backend, may_upgrade_to_api, forbids_cloud
+from .dialog_routing import preferred_backend, may_upgrade_to_api, forbids_cloud, api_thinking_enabled
+from .conversation_policy import LOCAL_SYSTEM_PROMPT, MODEL_IDENTITY_REPLY, API_IDENTITY_REPLY, model_identity_question
+from .dialog_memory import ConversationMemory
+
+
+class _RecordedSpeech:
+    """Carry wake eligibility alongside the existing fallback WAV recording."""
+    def __init__(self,path,decode,wake_at_start=False):
+        self.path=path;self.decode=decode;self.wake_at_start=wake_at_start
+    def finish(self,cancelled):return '' if cancelled() else self.decode(self.path)
+    def close(self):Path(self.path).unlink(missing_ok=True)
 
 
 class LocalAIClient:
     def __init__(self, config):
         self.config = config
         self.history = []
+        self.memory = ConversationMemory(max_rounds=getattr(config.llm,'history_turns',8))
+        self.session_route = 'api' if getattr(config.llm,'api_only',False) else 'auto'
+        self._api_confirmation_until = 0.0
+        # A fresh client never reloads a prior boot's database conversation.
+        self.session_id = uuid.uuid4().hex
         self._vosk_models = {}
         self._asr_lock=threading.Lock()
         self.last_metrics={}
         self._network_lock=threading.Lock()
         self._reply_response=None
         self.mood = MoodStore(config.root_dir() / config.llm.mood_path)
-        self.last_source = '本地模型'
+        self.mood.value=0  # New GUI/boot = a fresh conversation, including tone.
+        self.last_source = 'DeepSeek API' if getattr(config.llm,'api_only',False) else '本地模型'
         self.last_note = ''
 
     def prepare_asr(self):
         with self._asr_lock:self._prepare_asr()
+
+    def reset_context(self):
+        self.history=[];self.memory.reset()
+        self.session_route='api' if getattr(self.config.llm,'api_only',False) else 'auto'
+        self._api_confirmation_until=0.;self.session_id=uuid.uuid4().hex;self.mood.value=0
+
+    def remember_turn(self,text,answer):
+        self.memory.observe_turn(text,answer)
+        pair=[{'role':'user','content':text},{'role':'assistant','content':answer}]
+        if self.history[-2:]!=pair:self.history=(self.history+pair)[-2*getattr(self.config.llm,'history_turns',8):]
+
+    def conversation_control(self,text):
+        """Fixed identity/route/name replies run before model or image routing."""
+        value=re.sub(r'[\s，。！？,.!?]','',normalize_input(text)).lower()
+        if model_identity_question(text):
+            if getattr(self.config.llm,'api_only',False):
+                self._api_confirmation_until=0.;return API_IDENTITY_REPLY
+            self._api_confirmation_until=time.monotonic()+30.
+            return MODEL_IDENTITY_REPLY
+        pending=time.monotonic()<self._api_confirmation_until
+        self._api_confirmation_until=0.
+        if pending and value in ('是','是的','好','好的','可以','切换','切换吧','切换到api','yes','ok'):
+            ready,note=self.api_status()
+            if not ready:self.last_note=note;return 'API尚未就绪，继续使用当前模式。'
+            self.session_route='api';return '已切换到API模式。'
+        if pending and value in ('不用','不需要','不要','否','不了','no'):
+            return '好的，保持当前回复模式。'
+        for route,pattern in (
+            ('auto',r'^(?:请)?(?:切回|切换到|切换|恢复|使用)?自动(?:选择|模式|分流)?$'),
+            ('local',r'^(?:请)?(?:切回|切换到|切换|改用|只用|使用)本地(?:模型|模式)?$'),
+            ('api',r'^(?:请)?(?:切换到|切换|切到|改用|使用)(?:api|deepseek|云端)(?:模型|模式|接入)?$')):
+            if re.fullmatch(pattern,value):
+                if getattr(self.config.llm,'api_only',False):
+                    self.session_route='api'
+                    if getattr(self.config.llm,'qwen_preprocess_enabled',False):
+                        return '当前对话固定使用DeepSeek API，千问仅作后台辅助。'
+                    return '当前已固定使用DeepSeek API，本地大模型已停用。'
+                if route=='api' and not self.api_ready():return 'API尚未就绪，继续使用当前模式。'
+                self.session_route=route
+                return {'auto':'已恢复自动选择回复模式。','local':'已切换到本地模型。','api':'已切换到API模式。'}[route]
+        introduced=self.memory.observe_turn(text,'')
+        if introduced and self.memory.user_name:return '记住了，你叫%s。'%self.memory.user_name
+        if re.search(r'我(?:叫什么|叫啥|的名字(?:是什么|叫什么))',text) and len(text)<80:
+            return '你叫%s。'%self.memory.user_name if self.memory.user_name else '这次会话你还没有告诉我名字。'
+        return None
 
     def _prepare_asr(self):
         if self.config.llm.asr_backend!='vosk': return
@@ -177,8 +239,28 @@ class LocalAIClient:
         text = normalize_input(text)
         if not text: raise ValueError('请输入想说的内容')
         if route not in ('auto', 'local', 'api'): raise ValueError('未知对话模式')
+        self.last_note=''
+        fixed=self.conversation_control(text)
+        if not fixed and not image:
+            from .dialog_audio import preset_key,load_presets
+            key=preset_key(text)
+            if key:fixed=load_presets(self.config)[key]
+        if fixed:
+            self.last_source='本地固定回复';self.last_metrics={'backend':'fixed','first_content_seconds':0.,'reasoning_chars':0}
+            self.remember_turn(text,fixed)
+            if on_backend:on_backend('fixed')
+            if on_delta:on_delta(fixed)
+            return fixed
         cfg = self.config.llm
-        preferred = preferred_backend(text, route)
+        api_thinking=api_thinking_enabled(cfg,text)
+        api_only=bool(getattr(cfg,'api_only',False))
+        if api_only:
+            if forbids_cloud(text):raise RuntimeError('当前仅启用DeepSeek API；本次要求不上云，因此未发送问题。')
+            route='api'
+        else:
+            if route=='auto' and self.session_route!='auto':route=self.session_route
+            if forbids_cloud(text):route='local'
+        preferred = preferred_backend(text, route,history_chars=sum(len(m.get('content','')) for m in self.history))
         thinking = preferred == 'api' or needs_thinking(text)
         api_ready,api_note=self.api_status()
         if route=='api' and not api_ready:
@@ -189,6 +271,7 @@ class LocalAIClient:
                            'upgraded_to_api':False}
         if preferred == 'api' and not use_api: self.last_note = api_note+'；使用本地模型'
         if use_api and image and not cfg.api_allow_images:
+            if api_only:raise RuntimeError('当前DeepSeek API未启用画面接入，请改问本地检测状态。')
             use_api = False; self.last_note = '画面使用本地模型，API图片上传未开启'
         self.last_metrics['initial_backend']='api' if use_api else 'local'
         limit = cfg.thinking_max_chars if thinking else cfg.regular_max_chars
@@ -209,26 +292,38 @@ class LocalAIClient:
             if on_delta:on_delta(value)
         def generate(api):
             nonlocal limit,sentences
-            self.last_source = '思考API' if api else '本地模型'
+            if api_only and not api:raise RuntimeError('本地大模型已停用')
+            self.last_source = ('思考API' if api_thinking else 'DeepSeek API') if api else '本地模型'
             self.last_metrics['backend']='api' if api else 'local'
+            if api:self.last_metrics['api_thinking']=api_thinking
             if on_backend:on_backend('api' if api else 'local')
             if api:
-                limit,sentences=cfg.thinking_max_chars,3
-                rules=CONSTRAINT_TEMPLATE.format(mood_val=self.mood.value)
-                rules+='\n本次最多%d字%d句。' % (limit,sentences)
+                fast=getattr(cfg,'api_auto_thinking',False) and not api_thinking
+                limit,sentences=(cfg.regular_max_chars,2) if fast else (cfg.thinking_max_chars,3)
+                if getattr(cfg,'api_auto_thinking',False):
+                    rules=('仅输出可直接朗读的连续口语正文，最多%d字%d句。'
+                           '直答，不复述问题，不输出思考、Markdown、列表或规则说明。'
+                           '情绪基准%d只影响措辞，不对外提及。')%(limit,sentences,self.mood.value)
+                else:
+                    rules=CONSTRAINT_TEMPLATE.format(mood_val=self.mood.value)
+                    rules+='\n本次最多%d字%d句。' % (limit,sentences)
                 system=cloud_system+'\n'+rules
-                history=self.history[-6:]
-                token_limit=cfg.api_max_tokens
+                history=bounded_local_history(self.history,getattr(cfg,'history_turns',8),getattr(cfg,'api_history_max_chars',1600))
+                token_limit=min(cfg.api_max_tokens,256) if fast else cfg.api_max_tokens
+                self.last_metrics['api_system_chars']=len(system)
             else:
                 limit=max(1,min(cfg.regular_max_chars,int(getattr(cfg,'local_max_chars',20))))
-                sentences=1
+                sentences=getattr(cfg,'local_max_sentences',2)
                 # Preserve the caller's system prompt verbatim; add only the
                 # essential runtime facts and one compact speech contract.
                 facts='无图不称看见；动作以回包为准。'
                 if re.search(r'舵机|PWM|脉宽|云台',text,re.I):
                     facts+='三线舵机无角度回传，手动不改PWM；指令角度非实测。'
                 if context:facts+='\n设备回包：'+context
-                system=(cfg.system_prompt or '你是小杨，本地语音助手。')+'\n'+facts+'\n'+compact_local_rules(self.mood.value,limit,sentences)
+                base=cfg.system_prompt or LOCAL_SYSTEM_PROMPT
+                # The new base prompt already includes the common truth rules.
+                if '无新鲜画面不称看见' in base:facts=facts.replace('无图不称看见；动作以回包为准。','')
+                system=base+'\n'+facts+'\n'+compact_local_rules(self.mood.value,limit,sentences)
                 history=bounded_local_history(self.history,getattr(cfg,'local_history_turns',1),
                                                getattr(cfg,'local_history_max_chars',64))
                 token_limit=max(1,min(cfg.max_tokens,int(getattr(cfg,'local_max_tokens',32))))
@@ -236,16 +331,22 @@ class LocalAIClient:
                 self.last_metrics['local_history_chars']=sum(len(item['content']) for item in history)
                 self.last_metrics['local_system_chars']=len(system)
                 self.last_metrics['local_max_tokens']=token_limit
+            session_facts=self.memory.factual_context(text)
+            if session_facts:system+='\n'+session_facts
             messages = [{'role':'system','content':system}]+history+[{'role':'user','content':content}]
             payload = dict(model=cfg.api_model if api else cfg.model, messages=messages,
                            stream=True, max_tokens=token_limit)
             headers = {'Content-Type':'application/json', 'Accept':'text/event-stream'}
             if api:
                 headers['Authorization'] = 'Bearer ' + self._api_key()
-                payload['thinking']={'type':'enabled' if cfg.api_thinking else 'disabled'}
-                if cfg.api_thinking:payload['reasoning_effort']=cfg.api_reasoning_effort
+                payload['thinking']={'type':'enabled' if api_thinking else 'disabled'}
+                if api_thinking:payload['reasoning_effort']=cfg.api_reasoning_effort
             else:
-                payload['chat_template_kwargs'] = {'enable_thinking':False}
+                local_thinking=bool(getattr(cfg,'local_thinking',True))
+                payload['chat_template_kwargs'] = {'enable_thinking':local_thinking}
+                payload['reasoning_budget_tokens']=int(getattr(cfg,'local_thinking_budget',32)) if local_thinking else 0
+                self.last_metrics['local_thinking']=local_thinking
+                self.last_metrics['local_thinking_budget']=payload['reasoning_budget_tokens']
                 payload['temperature']=.35
             endpoint = self._endpoint(cfg.api_endpoint if api else (cfg.endpoint or 'http://127.0.0.1:8080/v1/chat/completions'))
             request = urllib.request.Request(endpoint, data=json.dumps(payload).encode(), headers=headers)
@@ -275,7 +376,7 @@ class LocalAIClient:
                     if stopped and stopped():return ''
                     raise RuntimeError('DeepSeek连接中断，回答尚未完整' if final_started[0]
                                        else '本地与云端模型暂时无法生成回复') from None
-            elif use_api and cfg.api_fallback_local:
+            elif use_api and cfg.api_fallback_local and not api_only:
                 self.last_note = 'API暂不可用，已改用本地模型'
                 try:result = attempt(False)
                 except Exception:
@@ -290,7 +391,7 @@ class LocalAIClient:
         if reject_echo(answer,text):
             answer='我在呢，今天也可以一起聊聊。' if re.search(r'你好|在吗|hello|hi\b',text,re.I) else '这次没能给出有效回答，请换个说法。'
             self.last_note=(self.last_note+'；' if self.last_note else '')+'模型复述已拦截，使用简短兜底'
-        self.history=(self.history+[{'role':'user','content':text},{'role':'assistant','content':answer}])[-6:]
+        self.remember_turn(text,answer)
         return answer
 
     def _read_reply(self,request, timeout, on_delta, stopped, limit, sentences,metrics=None,on_reasoning=None):
@@ -334,8 +435,10 @@ class LocalAIClient:
                     if on_delta: on_delta(shown)
                     # Finish once the spoken answer is complete, rather than
                     # generating tokens which the speech contract would discard.
-                    completed=len(re.findall(r'[。！!]|(?<!\d)\.(?=\s|$)',shown))
-                    if completed>=sentences or len(shown)>=limit:break
+                    # The display cleaner may shorten a clause and add a dot.
+                    # Only the model's actual sentence boundary can end work.
+                    completed=len(re.findall(r'[。！？!?]|(?<!\d)\.(?=\s|$)',result))
+                    if completed>=sentences or (completed and len(result)>=limit):break
                     if len(result)>8192: raise RuntimeError('模型输出超过限制')
         if not result.strip():
             if finish_reason=='length':raise RuntimeError('思考token预算用尽，未返回最终回答')
@@ -347,6 +450,9 @@ class ConversationService:
     def __init__(self, app):
         self.app=app
         self.client=LocalAIClient(app.config)
+        from .qwen_preprocess import QwenPreprocessor
+        self.preprocessor=QwenPreprocessor(app.config)
+        self.business=None
         self._lock=threading.RLock()
         self._jobs=queue.Queue(maxsize=1)
         self._stop=threading.Event()
@@ -354,16 +460,61 @@ class ConversationService:
         self._thread=None
         self._vad_thread=None
         self._revision=0
-        self.reply_route='auto'
+        self.reply_route='api' if getattr(app.config.llm,'api_only',False) else 'auto'
         from .dialog_audio import DialogAudioCache
         speaker=getattr(app,'tts',None)
         self.voice_cache=DialogAudioCache(app.config,speaker) if speaker is not None else None
         self._awake_until=0.0
+        self._wake_hold=False
         self._state=dict(stage='待命',heard='',answer='',error='',latency=0.0,listening=False,
-                         source='本地模型',route_note='',mood_val=self.client.mood.value)
+                         source='DeepSeek API' if getattr(app.config.llm,'api_only',False) else '本地模型',route_note='',mood_val=self.client.mood.value)
 
     def snapshot(self):
-        with self._lock: return dict(self._state)
+        with self._lock:
+            required=bool(self.app.config.llm.require_wake_word)
+            remaining=max(0.,self._awake_until-time.monotonic())
+            return dict(self._state,reply_route=self.reply_route,session_id=self.client.session_id,
+                        context_turns=len(self.client.history)//2,
+                        qwen_preprocess=self.preprocessor.snapshot(),
+                        api_only=bool(getattr(self.app.config.llm,'api_only',False)),
+                        wake_required=required,awake=not required or self._wake_hold or remaining>0,
+                        wake_remaining_seconds=round(remaining,1),wake_holding=self._wake_hold,
+                        local_thinking=bool(getattr(self.app.config.llm,'local_thinking',True)))
+
+    def _open_wake_window(self,now=None):
+        with self._lock:
+            self._awake_until=(time.monotonic() if now is None else now)+float(self.app.config.llm.wake_window_seconds)
+            self._wake_hold=True
+
+    def _close_wake_window(self):
+        with self._lock:self._awake_until=0.;self._wake_hold=False
+
+    def _refresh_wake_window(self,stage,busy,now):
+        # Count idle time after a reply, never charge API/TTS time to the user.
+        with self._lock:
+            active=self._wake_hold or now<self._awake_until
+            if not active:return
+            if self._wake_hold and (busy or stage not in ('待命','错误') or self._jobs.unfinished_tasks):
+                self._awake_until=now+float(self.app.config.llm.wake_window_seconds)
+            elif self._wake_hold:
+                self._awake_until=now+float(self.app.config.llm.wake_window_seconds)
+                self._wake_hold=False
+            elif busy:
+                self._awake_until=now+float(self.app.config.llm.wake_window_seconds)
+
+    def set_reply_route(self,route):
+        if route not in ('auto','local','api'):raise ValueError('未知对话模式')
+        if getattr(self.app.config.llm,'api_only',False):route='api'
+        self.reply_route=route;self.client.session_route=route;self.client._api_confirmation_until=0.
+
+    def reset_context(self):
+        self.cancel();self.client.reset_context();self.reply_route=self.client.session_route
+        self._close_wake_window()
+        source='DeepSeek API' if getattr(self.app.config.llm,'api_only',False) else '本地模型'
+        self.client.last_metrics={}
+        if self.business is not None:self.business.reset()
+        self.update(heard='',answer='',heard_partial='',error='',source=source,route_note='本次会话上下文已清空',
+                    mood_val=self.client.mood.value,latency=0.,first_text_seconds=0.,first_sentence_seconds=0.,asr_seconds=0.,business_details={})
 
     def update(self, **values):
         with self._lock: self._state.update(values)
@@ -385,15 +536,25 @@ class ConversationService:
 
     def listen(self, enabled,activate=False):
         self._listen=bool(enabled and self.app.config.llm.enabled)
+        error=''
+        if self._listen:
+            try:
+                if not self.app.start_audio():
+                    self._listen=False;error='麦克风启动失败，请检查设备并重新开始监听'
+            except Exception as exc:
+                self._listen=False;error='麦克风启动失败：'+str(exc)
         self.update(listening=self._listen)
-        if enabled: self.app.start_audio()
+        if not self._listen:self._close_wake_window()
+        if error:self.update(error=error)
         if self._listen and activate:
-            self._awake_until=time.monotonic()+float(self.app.config.llm.wake_window_seconds)
+            self._open_wake_window()
             self.update(source='已唤醒',route_note='请直接提问；对话窗口结束后说“你好小杨”再次唤醒。')
             if self.app.config.tts.enabled and self.voice_cache is not None:self.voice_cache.enqueue('wake_zh')
+        return self._listen if enabled else True
 
     def cancel(self):
         with self._lock: self._revision+=1
+        self.client._api_confirmation_until=0.
         self.client.cancel_request()
         self.app.tts.stop()
         while True:
@@ -412,6 +573,7 @@ class ConversationService:
 
     def stop(self):
         self._stop.set()
+        self.preprocessor.stop()
         self._listen=False
         self.cancel()
         for thread in (self._vad_thread,self._thread):
@@ -437,30 +599,45 @@ class ConversationService:
         except queue.Full:
             if audio:
                 self._discard_audio(audio)
+            self.update(error='已有待处理的问题，请等待回复或点击停止回复后重试')
             return False
 
     def _complete(self, text, answer, started, source, note='', thinking=False,spoken_prefix='',preset=None):
         cfg=self.app.config.llm
-        answer=clean_tts_output(answer, cfg.thinking_max_chars if thinking else cfg.regular_max_chars,
-                                3 if thinking else 1)
+        if answer not in (MODEL_IDENTITY_REPLY,API_IDENTITY_REPLY):
+            answer=clean_tts_output(answer, cfg.thinking_max_chars if thinking else cfg.regular_max_chars,
+                                    3 if thinking else getattr(cfg,'local_max_sentences',2))
         if not answer: raise RuntimeError('没有生成可朗读内容')
+        visible=time.monotonic()-started
+        self.update(heard=text,answer=answer)
+        if not self.snapshot().get('first_text_seconds'):
+            self.update(first_text_seconds=round(visible,3))
+        # Start synthesis/playback before SQLite history and mood persistence.
+        # Those writes are not needed to speak the answer and may wait on a DB lock.
+        remaining=answer[len(spoken_prefix):].strip() if spoken_prefix and answer.startswith(spoken_prefix) else answer
+        if self.app.config.tts.enabled and remaining:
+            accepted=(self.voice_cache.enqueue(preset) if preset and self.voice_cache is not None
+                      else self.app.tts.enqueue(remaining))
+            if accepted and not self.snapshot().get('first_sentence_seconds'):
+                self.update(first_sentence_seconds=round(time.monotonic()-started,3))
+        self.client.remember_turn(text,answer)
         self.app.data.record_dialog('user',text)
         self.app.data.record_dialog('assistant',answer)
         warning=''
         try: self.client.mood.complete_turn(text)
         except OSError: warning='回复已生成，情绪状态保存失败'
-        # One cleaned utterance per answer: no raw tokens and no thinking filler.
-        remaining=answer[len(spoken_prefix):].strip() if spoken_prefix and answer.startswith(spoken_prefix) else answer
-        if self.app.config.tts.enabled and remaining:
-            if preset and self.voice_cache is not None:self.voice_cache.enqueue(preset)
-            else:self.app.tts.enqueue(remaining)
         self.update(heard=text,answer=answer,stage='待命',source=source,route_note=note,
                     mood_val=self.client.mood.value,error=warning,
                     latency=round(time.monotonic()-started,2))
 
     def record_once(self, seconds=5):
-        if self.snapshot()['stage'] not in ('待命','错误'): return False
-        self.app.start_audio()
+        if self.snapshot()['stage'] not in ('待命','错误'):
+            self.update(error='对话正在处理，请先停止回复或等待完成再录音');return False
+        try:
+            if not self.app.start_audio():
+                self.update(stage='错误',error='麦克风启动失败，未开始录音');return False
+        except Exception as exc:
+            self.update(stage='错误',error='麦克风启动失败：'+str(exc));return False
         revision=self._revision
         self.update(stage='录音中',error='')
         def capture():
@@ -500,13 +677,14 @@ class ConversationService:
                   "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
         return max(1, int(raw) if raw.isdigit() else digits.get(raw, 3))
 
-    def _wake(self,text):
+    def _wake(self,text,started_awake=False):
         """Return (accepted, remaining text); typed UI requests bypass this method."""
         separator=r'[，,。.!！?？\s]*'
         phrases=[item.strip() for item in self.app.config.llm.wake_phrases.split(',') if item.strip()]
-        # Common small-model homophones. They only open the dialogue window;
-        # they never execute hardware actions directly.
-        phrases.extend(('你好小羊','你好小阳','你好小洋','小羊在没','小阳在吗'))
+        # Only tolerate homophones of a configured wake phrase. Configuring
+        # "你好小杨" must not silently leave the old "小阳在吗" trigger active.
+        if '你好小杨' in phrases:phrases.extend(('你好小羊','你好小阳','你好小洋','你好小扬'))
+        if '小杨在没' in phrases:phrases.extend(('小羊在没','小阳在吗'))
         alternatives=[]
         for phrase in phrases:
             clean=re.sub(r'[，,。.!！?？\s]','',phrase)
@@ -515,12 +693,13 @@ class ConversationService:
         match=re.match(pattern,text,re.I)
         now=time.monotonic()
         if match:
-            self._awake_until=now+float(self.app.config.llm.wake_window_seconds)
+            self._open_wake_window(now)
             return True,text[match.end():].strip()
         if not getattr(self.app.config.llm,'require_wake_word',True):return True,text.strip()
-        if now<self._awake_until:
-            self._awake_until=now+float(self.app.config.llm.wake_window_seconds)
-            return True,text.strip()
+        with self._lock:
+            if started_awake or self._wake_hold or now<self._awake_until:
+                self._open_wake_window(now)
+                return True,text.strip()
         return False,''
 
     def _security_answer(self, text):
@@ -563,6 +742,54 @@ class ConversationService:
             answer += " 记录超过查询上限，结果可能不完整。" if re.search(r"[\u3400-\u9fff]", text) else " The event query limit was reached."
         return answer
 
+    def _voice_demo_answer(self, text):
+        """Handle the five spoken demo intents with current database values."""
+        if getattr(self.app.config.llm,'business_tools_enabled',False):
+            from .business_queries import BusinessQueries,NeedsClarification
+            try:
+                query=BusinessQueries(self.app.data.store.path,getattr(getattr(self.app,'attendance',None),'repository',None))
+                request=query.parse(text)
+                return query.query(request)['summary'] if request else ''
+            except NeedsClarification as exc:return str(exc)
+        from .backend_summary import voice_demo_summary, SummaryUnavailable
+        value = re.sub(r'[\s，。！？,!?、]', '', text).lower()
+        intent = None
+        person = ''
+        if re.search(r'今天.*(?:刷脸|通行|进门)|(?:刷脸|通行|进门).*今天', value) and re.search(r'多少|几人|几次|总量|总数|共|一共有', value):
+            intent = 'passage'
+        elif re.search(r'陌生人', value) and re.search(r'多少|几人|几个|几位|有没有|抓拍', value):
+            intent = 'strangers_today'
+        elif re.search(r'异常|告警|报警', value) and re.search(r'今天|今日|现在|目前|有无|有没有|什么|东西', value):
+            intent = 'alerts_today'
+        elif re.search(r'没到|未到|还没到|还未到|没来|未进门', value) and re.search(r'多少|几人|几位|还有|目前|现在', value):
+            intent = 'not_arrived'
+        elif re.search(r'今早|今天早上|早上', value) and re.search(r'来过|进门|到过|刷脸', value):
+            found = re.search(r'(.{1,20}?)(?:今早|今天早上|早上)', text)
+            person = (found.group(1) if found else '').strip(' ，,？?')
+            person = re.sub(r'^(?:帮我|请|查一下|查查|看看)+', '', person).strip()
+            if person:
+                intent = 'person_morning'
+        if not intent:
+            return ''
+        try:
+            result = voice_demo_summary(self.app.data.store.path, intent, person)
+        except (SummaryUnavailable, OSError, ValueError, KeyError, TypeError):
+            return '数据库暂时无法读取，不能把读取失败当作零人，请稍后再问。'
+        if intent == 'passage':
+            return '已查询数据库，今日住户通行共%d人次，全部核验通过。' % result['count']
+        if intent == 'strangers_today':
+            return '今日共抓拍%d位陌生人，已过滤重复数据，照片与生图提示词均已存档。' % result['count']
+        if intent == 'person_morning':
+            if not result['event_time']:
+                return '查询记录中，今早没有找到%s的刷脸通行记录。' % person
+            try:clock=datetime.fromisoformat(result['event_time'].replace('Z','+00:00')).strftime('%H:%M')
+            except ValueError:clock=result['event_time']
+            return '查询到今早%s刷脸进入，通行记录已入库。' % clock
+        if intent == 'alerts_today':
+            return ('今日无异常告警，云台巡航与门禁识别均运行正常。' if not result['count']
+                    else '今日共记录%d条异常告警，请查看告警列表核实。' % result['count'])
+        return '在册人员共%d位，目前还有%d位未产生今日通行记录。' % (result['total'], result['not_arrived'])
+
     def _backend_answer(self,text):
         from .backend_summary import query_intent,period_args,answer_summary,SummaryUnavailable
         intent=query_intent(text,getattr(self,'_last_backend_intent',None))
@@ -576,6 +803,20 @@ class ConversationService:
         try:return answer_summary(intent,reader(**period_args(text)))
         except (SummaryUnavailable,OSError,ValueError,KeyError,TypeError):
             return '数据库暂时无法读取，不能把读取失败当作零人，请稍后再问。'
+
+    def _attendance_answer(self,text):
+        service=getattr(self.app,'attendance',None)
+        if service is None:return ''
+        try:
+            if not hasattr(self,'_attendance_dialog'):
+                from .attendance_dialog import AttendanceDialog
+                self._attendance_dialog=AttendanceDialog(service.repository,
+                    lambda result:self.update(export_path=result['path']))
+            return self._attendance_dialog.answer(text)
+        except (OSError,ValueError,TypeError) as exc:
+            return '考勤查询或导出未完成：'+str(exc)
+        except Exception:
+            return '考勤数据库暂时无法读取，未确认导出成功，请稍后重试。'
 
     def _thinking_prompt(self):
         path=self.app.config.root_dir()/self.app.config.tts.thinking_audio_path
@@ -642,19 +883,22 @@ class ConversationService:
             try: text,audio,with_image,revision,route=self._jobs.get(timeout=.2)
             except queue.Empty: continue
             started=time.monotonic()
-            cancelled=lambda: self._stop.is_set() or revision!=self._revision
-            chunks=None
+            cancelled=lambda revision=revision: self._stop.is_set() or revision!=self._revision
+            chunks=None;ack_timer=None;reply_visible=threading.Event();reply_finished=threading.Event()
+            ack_lock=threading.Lock()
             try:
                 if cancelled(): continue
+                self.client.last_metrics={}
                 self.update(stage='语音识别' if audio else '生成回复',error='',answer='',heard_partial='',
                             first_text_seconds=0.,first_sentence_seconds=0.,asr_seconds=0.)
                 if audio:
                     asr_started=time.monotonic()
                     text=audio.finish(cancelled) if hasattr(audio,'finish') else self.client.transcribe(audio)
                     self.update(asr_seconds=round(time.monotonic()-asr_started,3))
+                    if cancelled():continue
                     if not text or text.strip() in ('谢谢观看','感谢观看','Thank you.','you','嗯','啊','呃','哦'):
                         self.update(stage='待命'); continue
-                    accepted,text_after_wake=self._wake(text)
+                    accepted,text_after_wake=self._wake(text,started_awake=getattr(audio,'wake_at_start',False) is True)
                     if not accepted:
                         self.update(heard=text,answer='',stage='待命',source='等待唤醒',
                             route_note='请说“你好小杨”，或点“开始语音对话”后直接提问。'); continue
@@ -664,14 +908,47 @@ class ConversationService:
                     text=text_after_wake
                 if cancelled(): continue
                 text=normalize_input(text)
-                self.update(heard=text,stage='读取画面' if with_image else '生成回复',route_note='')
-                from .dialog_audio import preset_key,SpeechChunks
-                key=preset_key(text) if route!='api' and not with_image else None
-                if key and self.voice_cache is not None:
-                    self._complete(text,self.voice_cache.phrase(key),started,'本地预设',preset=key)
+                self.update(heard=text,stage='读取画面' if with_image else '生成回复',route_note='',business_details={})
+                self.client.last_note=''
+                fixed=self.client.conversation_control(text)
+                if fixed is not None:
+                    self.reply_route=self.client.session_route
+                    self.client.last_metrics={'backend':'fixed','first_content_seconds':0.,'reasoning_chars':0}
+                    self._complete(text,fixed,started,'本地固定回复',self.client.last_note)
                     continue
-                direct_answer=self._backend_answer(text)
+                api_only=bool(getattr(self.app.config.llm,'api_only',False))
+                if forbids_cloud(text):route='local'
+                elif api_only:route='api'
+                from .dialog_audio import preset_key,SpeechChunks
+                key=preset_key(text) if not with_image else None
+                if key:
+                    from .dialog_audio import load_presets
+                    self.client.last_metrics={'backend':'fixed','preset':key,'first_content_seconds':0.,'reasoning_chars':0}
+                    phrase=self.voice_cache.phrase(key) if self.voice_cache is not None else load_presets(self.app.config)[key]
+                    self._complete(text,phrase,started,'本地预设',preset=key)
+                    if key=='bye_zh':self._close_wake_window()
+                    continue
+                if getattr(self.app.config.llm,'business_tools_enabled',False) and not with_image:
+                    if self.business is None:
+                        from .business_dialog import BusinessDialog
+                        self.business=BusinessDialog(self.app,self.client,self.preprocessor)
+                    def business_delta(value):
+                        if not cancelled() and value:
+                            self.update(answer=value,first_text_seconds=round(time.monotonic()-started,3))
+                    outcome=self.business.handle(text,cancelled,business_delta)
+                    if cancelled():continue
+                    if outcome is not None:
+                        self.client.last_metrics=outcome.get('metrics',{'backend':'data'})
+                        self.update(business_details=outcome.get('details',{}))
+                        if outcome.get('export_path'):self.update(export_path=outcome['export_path'])
+                        self._complete(text,outcome['answer'],started,outcome.get('source','本地业务数据'),thinking=True)
+                        continue
+                direct_answer=self._voice_demo_answer(text) if not getattr(self.app.config.llm,'business_tools_enabled',False) else ''
                 direct_source='本地实时数据'
+                if not direct_answer:
+                    direct_answer=self._attendance_answer(text);direct_source='本地考勤数据'
+                if not direct_answer:
+                    direct_answer=self._backend_answer(text);direct_source='本地实时数据'
                 if not direct_answer:
                     direct_answer=self._security_answer(text);direct_source='本地记录'
                 if not direct_answer:
@@ -679,13 +956,24 @@ class ConversationService:
                 if not direct_answer:
                     direct_answer=self._detection_answer(text);direct_source='本地检测状态'
                 if direct_answer:
-                    self._complete(text,direct_answer,started,direct_source,thinking=direct_source in ('本地记录','本地实时数据'))
+                    if cancelled():continue
+                    self.client.last_metrics={'backend':'data','data_source':direct_source,
+                        'first_content_seconds':round(time.monotonic()-started,3),'reasoning_chars':0}
+                    self._complete(text,direct_answer,started,direct_source,thinking=direct_source in ('本地记录','本地实时数据','本地考勤数据'))
                     continue
-                use_image=with_image or bool(re.search(r'看看|画面|摄像头|镜头|你看到|看到了|look|camera|what.*see|image',text,re.I))
+                if api_only and forbids_cloud(text):
+                    self._complete(text,'当前只启用DeepSeek API，这次要求不上云，因此未发送问题。',started,'接口状态')
+                    continue
+                if api_only and with_image and not self.app.config.llm.api_allow_images:
+                    self._complete(text,'当前API未开启画面接入，可以询问本地检测状态。',started,'接口状态')
+                    continue
+                use_image=with_image if api_only else (with_image or bool(re.search(r'看看|画面|摄像头|镜头|你看到|看到了|look|camera|what.*see|image',text,re.I)))
                 image=self._image() if use_image else None
                 chunks=SpeechChunks(lambda part:self.app.config.tts.enabled and self.app.tts.enqueue(part))
                 def delta(answer):
                     if cancelled(): return
+                    if answer:
+                        with ack_lock:reply_visible.set()
                     self.update(answer=answer,stage='生成回复',source=self.client.last_source,route_note=self.client.last_note)
                     if answer and not self.snapshot().get('first_text_seconds'):
                         self.update(first_text_seconds=round(time.monotonic()-started,3))
@@ -703,23 +991,36 @@ class ConversationService:
                 stream_route='api' if use_api else route
                 acknowledged=[False]
                 def backend(value):
+                    nonlocal ack_timer
                     if cancelled():return
                     if value=='api':
-                        # This callback also handles an actual local timeout
-                        # upgrade. Never announce the cloud for ordinary local
-                        # questions, and never replay a full local answer.
-                        if not acknowledged[0]:
-                            self._thinking_prompt();acknowledged[0]=True
-                        self.update(stage='思考中（DeepSeek）',source='DeepSeek')
+                        deliberate=api_thinking_enabled(self.app.config.llm,text)
+                        if not acknowledged[0] and self.app.config.tts.enabled:
+                            acknowledged[0]=True
+                            if not getattr(self.app.config.llm,'api_auto_thinking',False):
+                                self._thinking_prompt()
+                            elif deliberate:
+                                # Fast answers must not wait behind a filler.
+                                # Bind this job's cancellation state before the next loop iteration.
+                                def acknowledge(visible=reply_visible,finished=reply_finished,
+                                                guard=cancelled,lock=ack_lock):
+                                    with lock:
+                                        if not visible.is_set() and not finished.is_set() and not guard() and not self.app.tts.busy:
+                                            self._thinking_prompt()
+                                ack_timer=threading.Timer(2.5,acknowledge);ack_timer.daemon=True;ack_timer.start()
+                        self.update(stage='思考中（DeepSeek）' if deliberate else '快速回答（DeepSeek）',source='DeepSeek')
                     else:self.update(stage='生成回复（本地）',source='本地模型')
                 def reasoning():
-                    if not cancelled():self.update(stage='思考中（DeepSeek）')
+                    if not cancelled():
+                        stage='思考中（DeepSeek）' if self.client.last_metrics.get('backend')=='api' else '本地思考中'
+                        self.update(stage=stage)
                 backend('api' if use_api else 'local')
                 answer=self.client.stream(text,image,delta,cancelled,route=stream_route,
                                           context=self._device_context(text),on_reasoning=reasoning,
                                           on_backend=backend)
                 if cancelled(): continue
-                cloud_answer=self.client.last_source=='思考API'
+                reply_finished.set()
+                cloud_answer=self.client.last_metrics.get('backend')=='api' or self.client.last_source in ('思考API','DeepSeek API')
                 self._complete(text,answer,started,self.client.last_source,
                                self.client.last_note or (api_note if cloud_answer else ''),
                                thinking=cloud_answer or needs_thinking(text),spoken_prefix=chunks.spoken)
@@ -730,6 +1031,8 @@ class ConversationService:
                     if chunks is not None and chunks.spoken and self.app.config.tts.enabled:
                         self.app.tts.enqueue('刚才连接中断，这次回答还没说完。')
             finally:
+                reply_finished.set()
+                if ack_timer is not None:ack_timer.cancel()
                 self._discard_audio(audio)
                 self._jobs.task_done()
 
@@ -739,10 +1042,12 @@ class ConversationService:
         active=0
         last_finish=0.0
         noise=[]
-        session=None;cursor=None;last_sequence=None
+        session=None;cursor=None;last_sequence=None;capture_awake=False
         while not self._stop.wait(.05):
             stage=self.snapshot()['stage']
-            if not self._listen or self.app.tts.busy or stage not in ('待命','错误','收听中'):
+            busy=self.app.tts.busy
+            self._refresh_wake_window(stage,busy,time.monotonic())
+            if not self._listen or busy or stage not in ('待命','错误','收听中'):
                 if session is not None:session.close();session=None
                 onset=None; active=0; last_finish=time.monotonic()
                 continue
@@ -771,6 +1076,8 @@ class ConversationService:
                 if active>=2:
                     if onset is None:
                         onset=now-.2
+                        with self._lock:
+                            capture_awake=self._wake_hold or now<self._awake_until
                         self.update(stage='收听中',heard_partial='')
                         if (self.app.config.llm.stream_asr and self.app.config.llm.asr_backend=='vosk'
                                 and hasattr(self.app.audio,'pcm_since')):
@@ -783,7 +1090,9 @@ class ConversationService:
                                 if enhanced:
                                     session=self.client.streaming_asr(partial,enhanced_pcm=True)
                                 else:session=self.client.streaming_asr(partial)
-                                cursor,frames,_=(self.app.audio.pcm_since(pre_roll=.6) if enhanced else self.app.audio.pcm_since())
+                                # Keep word beginnings, but exclude the just-finished TTS tail.
+                                pre_roll=min(.6,max(.1,now-last_finish-.02))
+                                cursor,frames,_=self.app.audio.pcm_since(pre_roll=pre_roll)
                                 for _,pcm in frames:session.feed(pcm)
                             except Exception:
                                 if session is not None:session.close()
@@ -798,10 +1107,12 @@ class ConversationService:
                 seconds=min(10,now-onset+.3)
                 if last_voice-onset>=.25:
                     if session is not None:
+                        session.wake_at_start=capture_awake
                         session.end();audio=session;session=None
                     else:
                         directory=self.app.config.root_dir()/'logs'/'dialog-tmp'
                         audio=self.app.audio.save_last(seconds,directory)
+                        if audio:audio=_RecordedSpeech(audio,self.client.transcribe,capture_awake)
                     if audio:
                         self.update(stage='语音识别',heard_partial='')
                         if not self.submit(audio=audio):self.update(stage='待命')

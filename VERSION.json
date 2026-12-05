@@ -1,0 +1,27 @@
+{
+  "package": "xiaoyang-active-vision-source",
+  "organized_on": "2026-12-05",
+  "upper_source_snapshot": "2026-12-01-competition-final",
+  "lower_firmware": "1.24",
+  "serial_protocol": 2,
+  "source_archive_sha256": "a15dd39ad8dadf18c72388fa610bbbc585292d62ea4dcee0b51cde0675eceeac",
+  "recognition": "MediaPipe landmarks + OpenCV SFace 128D",
+  "control": "latest visual command; directional compensation; bounded 1..3x microstep quota",
+  "contains_models": false,
+  "contains_virtual_environments": false,
+  "contains_personal_database": false,
+  "contains_secrets": false,
+  "board_current_state_checked_on_organized_date": false,
+  "preserves_existing_calibration": true,
+  "local_validation": {
+    "upper_discovered": 772,
+    "upper_skipped": 15,
+    "safety_discovered": 38,
+    "safety_skipped": 3,
+    "failures": 0,
+    "micro_rate_host_check": true,
+    "keil_source_references_complete": true,
+    "reflash_performed": false,
+    "mechanical_test_performed": false
+  }
+}

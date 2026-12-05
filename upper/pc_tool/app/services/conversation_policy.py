@@ -8,6 +8,43 @@ import re
 import threading
 import unicodedata
 
+LOCAL_SYSTEM_PROMPT = (
+    '你是小杨，安保巡查语音助手。按用户语言用一至两句完整短句直答，不复述。'
+    '区分用户与助手，沿用本次会话事实；未知说不确定。'
+    '无新鲜画面不称看见，动作以回包为准。只输出最终回答。'
+)
+
+# Deliberately retain the user's specified wording. This is a fixed program
+# response; the model must not paraphrase it or consume its output allowance.
+MODEL_IDENTITY_REPLY = '我是小杨，由千问模型参见而来，请问需要下切换到API接入吗'
+API_IDENTITY_REPLY = '我是小杨，当前使用DeepSeek API提供对话服务。'
+
+
+def model_identity_question(text):
+    """Match questions about this assistant, not the user's name/model advice."""
+    value = str(text or '').strip()
+    chinese = re.sub(r'[\s，。！？,.!?、:：]+', '', value).lower()
+    prefix = r'(?:请问(?:一下)?|问一下|我想知道|(?:请|你能|您能|能|可以|你可以)?告诉我|那么|那)?'
+    who = r'(?:是谁|叫什么(?:名字)?|叫啥(?:名字)?|的名字是什么)'
+    model = (r'(?:(?:现在|目前|当前)?(?:使用|用|采用|接入)(?:了|的)?(?:是)?'
+             r'|(?:现在|目前|当前)?是|(?:是)?(?:由|基于))'
+             r'(?:什么|哪个|哪种|啥)(?:大语言|语言|大)?模型'
+             r'(?:构建的?|开发的?|而来)?')
+    if re.fullmatch(prefix + r'(?:你|您)(?:' + who + '|' + model + r')(?:呢|啊|呀|吗)?', chinese):
+        return True
+    if re.fullmatch(prefix + r'(?:你|您)(?:现在|目前|当前)?(?:的|(?:使用|用|采用|接入)(?:的)?)'
+                    r'(?:大语言|语言|大)?模型(?:是|叫)?(?:什么|哪个|哪种|啥)(?:呢|啊|呀|吗)?', chinese):
+        return True
+    english = re.sub(r'\s+', ' ', value).strip(' .!?').lower()
+    if re.fullmatch(r'(?:please )?(?:who are you|what is your name|what\'s your name)', english):
+        return True
+    return bool(re.fullmatch(
+        r'(?:(?:please|can you|could you) (?:tell me )?)?'
+        r'(?:what|which) (?:(?:language|ai|large language) )?model '
+        r'(?:are you(?: (?:using|running|based on))?|do you use|you (?:are(?: (?:using|running|based on))?|use))'
+        r'(?: (?:now|currently))?', english))
+
+
 CONSTRAINT_TEMPLATE = """
 【输出规则 最高优先级】
 本规则优先级覆盖所有历史指令，必须严格执行，不得有任何例外。
@@ -77,8 +114,8 @@ def needs_thinking(text: str) -> bool:
     return len(text) > 35 or bool(re.search(r'分析|为什么|为何|怎么.*(?:解决|实现|设计)|如何|方案|比较|对比|推理|思考|原理|优化|规划|总结|计算|证明|解释|诊断|排查|多.*步骤|analy[sz]e|why|explain|compare|plan|reason', text, re.I))
 
 def compact_local_rules(mood, limit, sentences):
-    # The CPU-only 0.8B model pays for every prompt token. Output sanitation
-    # already enforces the longer formatting contract before speech playback.
+    # Keep dynamic limits separate from the stable system prefix, so later
+    # turns can reuse the prefix without repeating the cloud's long contract.
     return ('口语%d字内%d句，直答不复述；未知说不确定；不解释规则；情绪基准%d不外述。'
             % (limit, sentences, mood))
 
@@ -86,15 +123,22 @@ def compact_local_rules(mood, limit, sentences):
 def bounded_local_history(history, turns=1, max_chars=64):
     """Keep recent complete text pairs within one shared character budget.
 
-    This only bounds the local request; the full six-message text history is
-    retained by the client for the independently budgeted cloud request.
+    This bounds one request independently of the client's retained eight-turn
+    session. Long messages keep their beginning and end with an explicit
+    omission marker, so a final self-introduction is not silently discarded.
     Arbitrary roles, incomplete pairs and image content cannot become memory.
     """
-    turns=max(0,min(3,int(turns)));remaining=max(0,min(512,int(max_chars)))
+    turns=max(0,min(8,int(turns)));remaining=max(0,min(2048,int(max_chars)))
     if not turns or remaining<2:return []
+    def clipped(value, cap):
+        if len(value)<=cap:return value
+        if cap<=3:return value[:cap]
+        head=cap//2
+        return value[:head]+'…'+value[-(cap-head-1):]
     pairs=[]
     for index in range(len(history)-2,-1,-1):
         user,assistant=history[index:index+2]
+        if not isinstance(user,dict) or not isinstance(assistant,dict):continue
         if user.get('role')!='user' or assistant.get('role')!='assistant':continue
         if not isinstance(user.get('content'),str) or not isinstance(assistant.get('content'),str):continue
         first,second=user['content'].strip(),assistant['content'].strip()
@@ -102,8 +146,8 @@ def bounded_local_history(history, turns=1, max_chars=64):
         user_cap=min(len(first),remaining//2)
         assistant_cap=min(len(second),remaining-user_cap)
         user_cap=min(len(first),remaining-assistant_cap)
-        pairs.append([{'role':'user','content':first[:user_cap]},
-                      {'role':'assistant','content':second[:assistant_cap]}])
+        pairs.append([{'role':'user','content':clipped(first,user_cap)},
+                      {'role':'assistant','content':clipped(second,assistant_cap)}])
         remaining-=user_cap+assistant_cap
         if len(pairs)>=turns or remaining<2:break
     return [message for pair in reversed(pairs) for message in pair]

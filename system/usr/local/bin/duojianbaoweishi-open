@@ -1,0 +1,45 @@
+#!/usr/bin/python3
+import ctypes as C,os,subprocess,time
+subprocess.run(['systemctl','start','duojianbaoweishi-guard'],check=True,timeout=30)
+pid=int(subprocess.check_output(['systemctl','show','-p','MainPID','--value','duojianbaoweishi-guard']))
+lib=C.CDLL('libX11.so.6')
+U=C.c_ulong;P=C.c_void_p;I=C.c_int
+lib.XOpenDisplay.argtypes=[C.c_char_p];lib.XOpenDisplay.restype=P
+lib.XDefaultRootWindow.argtypes=[P];lib.XDefaultRootWindow.restype=U
+lib.XInternAtom.argtypes=[P,C.c_char_p,I];lib.XInternAtom.restype=U
+lib.XGetWindowProperty.argtypes=[P,U,U,C.c_long,C.c_long,I,U,C.POINTER(U),C.POINTER(I),C.POINTER(U),C.POINTER(U),C.POINTER(P)]
+lib.XFree.argtypes=[P];lib.XMapRaised.argtypes=[P,U];lib.XFlush.argtypes=[P];lib.XCloseDisplay.argtypes=[P]
+d=lib.XOpenDisplay(os.environ.get('DISPLAY',':1').encode())
+if not d:raise SystemExit('无法连接图形桌面，请在VNC中启动')
+root=lib.XDefaultRootWindow(d)
+def atom(name):return lib.XInternAtom(d,name.encode(),0)
+def prop(window,name):
+    typ=U();fmt=I();count=U();after=U();data=P()
+    rc=lib.XGetWindowProperty(d,window,atom(name),0,4096,0,0,C.byref(typ),C.byref(fmt),C.byref(count),C.byref(after),C.byref(data))
+    try:
+        if rc!=0 or not data.value:return []
+        if fmt.value==32:return list(C.cast(data,C.POINTER(U))[:count.value])
+        if fmt.value==8:return C.string_at(data,count.value)
+        return []
+    finally:
+        if data.value:lib.XFree(data)
+class Message(C.Structure):
+    _fields_=[('type',I),('serial',U),('send_event',I),('display',P),('window',U),('message_type',U),('format',I),('data',C.c_long*5)]
+class Event(C.Union):_fields_=[('client',Message),('padding',C.c_long*24)]
+lib.XSendEvent.argtypes=[P,U,I,C.c_long,C.POINTER(Event)]
+try:
+    deadline=time.monotonic()+25
+    while time.monotonic()<deadline:
+        windows=prop(root,'_NET_CLIENT_LIST')
+        chosen=next((w for w in windows if prop(w,'_NET_WM_PID')==[pid] or
+            ('安保巡查'.encode() in (prop(w,'_NET_WM_NAME') or prop(w,'WM_NAME') or b''))),None)
+        if chosen:
+            lib.XMapRaised(d,chosen)
+            event=Event();event.client.type=33;event.client.send_event=1;event.client.display=d
+            event.client.window=chosen;event.client.message_type=atom('_NET_ACTIVE_WINDOW');event.client.format=32
+            event.client.data[0]=2
+            lib.XSendEvent(d,root,0,(1<<19)|(1<<20),C.byref(event));lib.XFlush(d)
+            print('ROBOT_WINDOW_OPEN',pid,int(chosen));break
+        time.sleep(.2)
+    else:raise SystemExit('服务已启动，界面仍在加载；请稍候查看任务栏')
+finally:lib.XCloseDisplay(d)

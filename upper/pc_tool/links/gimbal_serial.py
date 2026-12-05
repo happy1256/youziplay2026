@@ -42,13 +42,21 @@ class GimbalLink(BaseLink):
     def __init__(self, config: LinkConfig, params: Optional[GimbalParams] = None,
                  callbacks: Optional[LinkCallbacks] = None,
                  transport_factory: Callable[[str, int], Transport] = default_transport_factory,
-                 clock: Callable[[], float] = time.monotonic) -> None:
+                 clock: Callable[[], float] = time.monotonic, evidence=None) -> None:
         super().__init__(config=config, callbacks=callbacks or LinkCallbacks(),
                          transport_factory=transport_factory, stats=LinkStats())
         self.params = params or GimbalParams()
         if 1.0 / self.params.heartbeat_hz >= self.params.link_timeout_ms / 2000.0:
             raise ValueError("心跳间隔必须小于下位机链路超时的一半")
         self._clock = clock
+        self._evidence = evidence
+        self._visual_published_at = None
+        self._visual_context = {}
+        self._visual_slot_replacements = 0
+        self._motion_authority_used = False
+        self._motion_rearm_required = False
+        self._motion_rearm_reason = ''
+        self._stop_observation = None
         self._framer = c30d.UplinkAssembler()
         self._lock_pose = threading.RLock()
         self._pan = self._tilt = 0.0
@@ -91,12 +99,49 @@ class GimbalLink(BaseLink):
                            if self.config.log_path is not None and not self.config.dry_run else None)
 
     def supports_visual_controls(self) -> bool:
-        try: return tuple(map(int,self.firmware_version.split('.'))) >= (1,12)
-        except ValueError: return False
+        return c30d.firmware_at_least(self.firmware_version,1,12)
+
+    def _note(self, kind, **fields):
+        if self._evidence is not None:
+            try:self._evidence.record(kind, at=self._clock(), **fields)
+            except Exception:pass  # Diagnostics must never interrupt control.
+
+    @property
+    def motion_rearm_required(self):
+        return self._motion_rearm_required
+
+    @staticmethod
+    def _command_key(command):
+        # Wire keys: PID=(command,axis,parameter), microstep=(command,slot),
+        # search=(command). Configuration never queues historical values.
+        if command[1] == c30d.CMD_VIS_PID:
+            return command[:6]
+        if command[1] == c30d.CMD_MICROSTEP_CONFIG:
+            return command[:4]
+        return command[:2]
+
+    def _queue_latest_command(self, command):
+        key=self._command_key(command)
+        self._commands=deque(item for item in self._commands if self._command_key(item)!=key)
+        self._commands.append(command)
+
+    def _grant_motion(self):
+        self._motion_authority_used=True
+        self._motion_rearm_required=False
+        self._motion_rearm_reason=''
+        # A new deliberate action invalidates any previous stop observation.
+        self._stop_observation=None
+
+    def _revoke_motion(self, reason):
+        if not self._motion_authority_used:
+            return
+        self._motion_rearm_required=True
+        self._motion_rearm_reason=reason
+        self.stop_motion()
+        self._note('motion_authority_revoked', reason=reason)
 
     def supports_microstep_controls(self) -> bool:
-        try: return tuple(map(int,self.firmware_version.split('.'))) >= (1,22)
-        except ValueError: return False
+        return c30d.is_microstep_firmware(self.firmware_version)
 
     def queue_microstep_config(self) -> None:
         pulses=tuple(self.params.microstep_pulses)
@@ -106,7 +151,7 @@ class GimbalLink(BaseLink):
         with self._lock_pose:
             self._microstep_sent_mask=0
             for slot,(pulse,step) in enumerate(zip(pulses,degrees)):
-                self._commands.append(c30d.build_microstep_config_frame(slot,pulse,step))
+                self._queue_latest_command(c30d.build_microstep_config_frame(slot,pulse,step))
 
     def set_visual_pid(self, axis: int, kp: float, ki: float, kd: float) -> None:
         if axis not in (0,1) or any(not math.isfinite(v) or not 0<=v<=bound
@@ -116,31 +161,33 @@ class GimbalLink(BaseLink):
             if axis==0:self.params.pan_pid=(kp,ki,kd)
             else:self.params.tilt_pid=(kp,ki,kd)
             for parameter,value in enumerate((kp,ki,kd)):
-                self._commands.append(c30d.build_cmd_frame(c30d.CMD_VIS_PID,axis,parameter,round(value*1000)))
+                self._queue_latest_command(c30d.build_cmd_frame(c30d.CMD_VIS_PID,axis,parameter,round(value*1000)))
 
     def calibration_pulse(self,axis,offset_us,duration_ms=120):
         if axis not in (0,1) or not -20<=offset_us<=20 or not 20<=duration_ms<=150:
             raise ValueError('校准仅允许轴0/1、±20us、20～150ms')
         if any(not math.isfinite(float(v)) or int(v)!=v for v in (axis,offset_us,duration_ms)):
             raise ValueError('校准参数必须为整数')
-        try:supported=tuple(map(int,self.firmware_version.split('.')))>=(1,20)
-        except ValueError:supported=False
+        supported=c30d.firmware_at_least(self.firmware_version,1,20)
         with self._lock_pose:
             if not supported or not self.ready() or not self._motion_stopped:
                 raise ValueError('校准需要1.20固件、在线链路和停止跟踪状态')
             self._stop_sent=False
+            self._grant_motion()
             return self._write(c30d.build_cmd_frame(c30d.CMD_CALIBRATION_PULSE,
                 axis,int(offset_us),int(duration_ms)),code=c30d.CMD_FRAME_HEAD)
 
     def set_search(self, enabled: bool) -> None:
         with self._lock_pose:
+            if enabled and not c30d.supports_search_firmware(self.firmware_version):return
             if self._motion_stopped:return
             now=self._clock()
             if bool(enabled)==self._search and (not enabled or now<self._search_renew_at):return
             self._search=bool(enabled)
             self._search_renew_at=now+2.
-            self._commands.append(c30d.build_cmd_frame(c30d.CMD_SEARCH,int(enabled)))
+            self._queue_latest_command(c30d.build_cmd_frame(c30d.CMD_SEARCH,int(enabled)))
             if enabled:
+                self._grant_motion()
                 if not self._visual:
                     self._visual=True;self._visual_valid=False;self._enable=False
                 self._dirty=True
@@ -166,6 +213,7 @@ class GimbalLink(BaseLink):
         pan, tilt = c30d.clamp_angles(pan, tilt, (self.params.pan_min, self.params.pan_max),
                                      (self.params.tilt_min, self.params.tilt_max))
         with self._lock_pose:
+            if enable:self._grant_motion()
             self._motion_stopped=False
             self._stop_sent=False
             self._pan, self._tilt, self._enable = pan, tilt, enable
@@ -175,7 +223,8 @@ class GimbalLink(BaseLink):
 
     def set_visual_error(self, err_x: float, err_y: float, valid: bool = True,
                          confidence: int = 100, max_age: Optional[float] = None,
-                         source_at: Optional[float] = None, source_id=None) -> None:
+                         source_at: Optional[float] = None, source_id=None,
+                         source_evidence=None) -> bool:
         """Replace the visual slot once per exposure, retaining its source deadline.
 
         Serial heartbeats must not re-authorize the MCU's frame-gated microstep
@@ -184,17 +233,21 @@ class GimbalLink(BaseLink):
         if not math.isfinite(err_x) or not math.isfinite(err_y):
             valid, err_x, err_y = False, 0.0, 0.0
         with self._lock_pose:
-            if self._motion_stopped:return
+            if self._motion_stopped or self._motion_rearm_required:return False
             now = self._clock()
             if valid and source_at is not None:
                 if not math.isfinite(source_at) or source_at > now + 0.001:
                     valid = False
                 elif self._visual_source_at is not None and source_at <= self._visual_source_at:
-                    return
+                    return False
             if valid and source_id is not None and source_id == self._visual_source_id:
-                return
+                return False
+            if self._visual and self._visual_valid and self._dirty:
+                self._visual_slot_replacements+=1
             self._visual = True
             self._visual_valid = bool(valid)
+            self._visual_published_at=now
+            self._visual_context=dict(source_evidence or {})
             self._error_x, self._error_y = err_x, err_y
             self._confidence = max(0, min(100, int(confidence)))
             ttl = self.params.target_timeout if max_age is None else max(0.0, max_age)
@@ -202,6 +255,7 @@ class GimbalLink(BaseLink):
             if source_at is not None and math.isfinite(source_at):
                 self._target_until = min(self._target_until, source_at + self.params.target_timeout)
             if valid:
+                self._motion_authority_used=True
                 self._visual_source_id = source_id
                 self._visual_source_at = source_at
                 if now >= self._target_until:
@@ -210,6 +264,12 @@ class GimbalLink(BaseLink):
             if not self._visual_valid:self._enable=False
             self._center_remaining = 0
             self._dirty = True
+            self._note('visual_slot_updated', source_id=source_id, source_at=source_at,
+                       valid=bool(self._visual_valid), error_px=(err_x,err_y),
+                       expires_at=self._target_until,
+                       metrics={'capture_to_publish_ms':max(0.,now-source_at)*1000.}
+                               if self._visual_valid and source_at is not None and math.isfinite(source_at) else {})
+            return True
 
     def jog(self, delta_pan: float, delta_tilt: float) -> None:
         pose = self.pose()
@@ -218,6 +278,7 @@ class GimbalLink(BaseLink):
     def center(self) -> None:
         self.set_search(False)
         with self._lock_pose:
+            self._grant_motion()
             self._motion_stopped=False
             self._stop_sent=False
             self._visual = self._visual_valid = False
@@ -240,6 +301,7 @@ class GimbalLink(BaseLink):
 
     def resume_tracking(self) -> None:
         with self._lock_pose:
+            self._grant_motion()
             self._motion_stopped=False
             self._stop_sent=False
             self.tracking=True
@@ -254,6 +316,7 @@ class GimbalLink(BaseLink):
 
     def stop_motion(self) -> bool:
         """Synchronous, idempotent disable; no queued enable can follow it."""
+        requested_at=self._clock()
         with self._lock_pose:
             self.tracking=False
             self._motion_stopped=True
@@ -266,8 +329,46 @@ class GimbalLink(BaseLink):
             self._dirty=False
             self._next_tx=self._clock()+self._period
             if self._stop_sent:return True
+            request_id=None
+            if self._evidence is not None:
+                request_id=self._evidence.record('link_stop_requested',at=requested_at)
+            self._stop_observation={'request_id':request_id,'requested_at':requested_at,
+                'wire_completed_at':None,'neutral_status_observed_at':None,
+                'mechanical_stop_at':None,'ack_kind':'periodic_status_not_command_ack'}
             self._stop_sent=self._write(c30d.build_hold_frame(0,0),code=c30d.FRAME_HEAD)
+            finished_at=self._clock()
+            if self._stop_sent:self._stop_observation['wire_completed_at']=finished_at
+            self._note('stop_wire_completed' if self._stop_sent else 'stop_wire_failed',
+                request_id=request_id, requested_at=requested_at,
+                metrics={'stop_request_to_wire_ms':max(0.,finished_at-requested_at)*1000.}
+                        if self._stop_sent else {})
             return self._stop_sent
+
+    def _write(self, payload: bytes, code: int = -1) -> bool:
+        if self._evidence is None:
+            return super()._write(payload, code)
+        started=self._clock()
+        success=super()._write(payload,code)
+        completed=self._clock()
+        if payload and payload[0]==c30d.ERR_FRAME_HEAD:
+            source_at=self._visual_source_at
+            published_at=self._visual_published_at
+            detected_at=self._visual_context.get('detection_completed_at')
+            metrics={'serial_write_ms':max(0.,completed-started)*1000.}
+            valid=bool(len(payload)>5 and payload[5]&1)
+            if success and valid:
+                for name,value in (('capture_to_wire_ms',source_at),
+                                   ('publish_to_wire_ms',published_at),
+                                   ('detection_to_wire_ms',detected_at)):
+                    if isinstance(value,(float,int)) and math.isfinite(value) and value<=completed:
+                        metrics[name]=(completed-value)*1000.
+            self._note('visual_wire_completed' if success else 'visual_wire_failed',
+                source_id=self._visual_source_id,source_at=source_at,
+                capture_id=self._visual_context.get('capture_id'),
+                detection_completed_at=detected_at,control_published_at=published_at,
+                write_started_at=started,write_completed_at=completed,
+                valid=valid,metrics=metrics)
+        return success
 
     def pose(self) -> Dict[str, float]:
         with self._lock_pose:
@@ -293,7 +394,10 @@ class GimbalLink(BaseLink):
         if self._telemetry is not None:
             self._telemetry.reset()
             self._telemetry.flush(self.config.port, force=True)
-        self._commands.clear();self._search=False
+        with self._lock_pose:
+            self._stop_sent=False
+            self._revoke_motion('serial_reconnected')
+            self._commands.clear();self._search=False
         self._framer.reset()
         self._last_good_port = self.config.port
         self.last_status = self.last_stats_frame = self.last_error = self.last_debug = None
@@ -326,6 +430,7 @@ class GimbalLink(BaseLink):
             self._send_hello()
         if self.handshake_state == "ok":
             if now - max(self._status_at, self._hello_ack_at) > self.params.feedback_timeout:
+                self._revoke_motion('feedback_timeout')
                 self.hold()
                 self.handshake_state = "sent"
                 self._hello_tries = 0
@@ -343,6 +448,8 @@ class GimbalLink(BaseLink):
         # Caller owns _lock_pose. Marking dirty schedules one immediate invalid
         # AB; subsequent heartbeats remain HELLO without extending visual life.
         if self._visual and self._visual_valid and now >= self._target_until:
+            self._note('visual_source_expired',source_id=self._visual_source_id,
+                       source_at=self._visual_source_at,deadline=self._target_until)
             self._visual_valid = self._enable = False
             self._dirty = True
 
@@ -400,6 +507,9 @@ class GimbalLink(BaseLink):
                     self._next_tx = now + self._period
                     self._write(payload, code=payload[0])
         data = transport.read(256)
+        # Timestamp receipt after the blocking read, not before configuration
+        # writes/read timeouts. This is software receipt, not MCU sample time.
+        now = self._clock()
         if not data:
             if self._telemetry is not None: self._telemetry.flush(self.config.port)
             return
@@ -435,10 +545,21 @@ class GimbalLink(BaseLink):
             elif isinstance(event, c30d.StatusFrame):
                 self.last_status = event
                 self._status_at = now
+                stop=self._stop_observation
+                if (stop and stop['wire_completed_at'] is not None
+                        and stop['neutral_status_observed_at'] is None
+                        and now>=stop['wire_completed_at']
+                        and not event.tracking and event.pan_us==1500 and event.tilt_us==1500):
+                    stop['neutral_status_observed_at']=now
+                    self._note('stop_feedback_observed',request_id=stop['request_id'],
+                        status_seq=event.seq,pan_us=event.pan_us,tilt_us=event.tilt_us,
+                        feedback_kind='periodic_status_not_command_ack',
+                        metrics={'stop_wire_to_neutral_status_ms':(now-stop['wire_completed_at'])*1000.})
                 if self.handshake_state == 'ok' and not event.status & c30d.STATUS_HANDSHAKED:
                     # A fresh MCU boot revokes all pre-reset commands even when
                     # serial stays open and the 600ms feedback timer has not expired.
                     with self._lock_pose:
+                        self._revoke_motion('mcu_reset')
                         self._commands.clear();self._search=False
                         self._pan,self._tilt=event.pan_deg,event.tilt_deg
                         self.hold()
@@ -512,6 +633,12 @@ class GimbalLink(BaseLink):
                     if self._visual_source_at is not None else None),
                 "visual_remaining_ms": max(0.,self._target_until-self._clock())*1000.,
                 "visual_pending": bool(self._visual and self._visual_valid and self._dirty),
+                "visual_slot_capacity": 1,
+                "visual_slot_replacements":self._visual_slot_replacements,
+                "configuration_commands_pending":len(self._commands),
+                "motion_rearm_required":self._motion_rearm_required,
+                "motion_rearm_reason":self._motion_rearm_reason,
+                "stop_observation":dict(self._stop_observation) if self._stop_observation else None,
                 "search_active": bool(observation and observation.flags & 0x80),
                 "battery_mv": battery, "open_loop": status.open_loop if status else True,
                 "stats": self.stats.as_dict(), "handshake_state": self.handshake_state,

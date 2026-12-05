@@ -4,7 +4,7 @@ from __future__ import annotations
 import tkinter as tk
 from tkinter import messagebox, ttk
 
-from core.config import ConfigError
+from core.config import Config,ConfigError
 from safety_yolov8.config import load_config,validate as validate_safety
 from safety_yolov8.ipc import atomic_json
 import json
@@ -118,10 +118,19 @@ FIELDS = [
         ("llm", "api_endpoint", "DeepSeek 接口地址", str),
         ("llm", "api_model", "DeepSeek 模型名", str),
         ("llm", "api_thinking", "启用API思考模式", bool),
+        ("llm", "api_auto_thinking", "只在复杂问题时启用思考", bool),
+        ("llm", "business_tools_enabled", "启用业务查询与DeepSeek工具", bool),
+        ("llm", "qwen_preprocess_enabled", "千问后台意图辅助（不阻塞回答）", bool),
         ("llm", "api_reasoning_effort", "思考强度(low/high/max)", str),
         ("llm", "api_max_tokens", "API独立token预算", int),
         ("llm", "local_fallback_api", "本地故障时允许云端接替", bool),
         ("llm", "local_timeout_seconds", "本地模型超时(秒)", float),
+        ("llm", "local_thinking", "启用本地思考模式", bool),
+        ("llm", "local_thinking_budget", "本地思考token预算", int),
+        ("llm", "local_max_tokens", "本地总生成token预算", int),
+        ("llm", "local_history_turns", "本地携带最近对话轮数", int),
+        ("llm", "local_history_max_chars", "本地历史字符预算", int),
+        ("llm", "history_turns", "本次会话最多保留轮数", int),
         ("llm", "preset_file", "本地预设文案文件", str),
         ("llm", "api_key_env", "DeepSeek 密钥环境变量", str),
         ("llm", "api_key_file", "DeepSeek 密钥文件", str),
@@ -161,6 +170,16 @@ FIELDS = [
 SAFETY_FIELDS=[('enabled','启用安全检测',bool),('confidence','全局检测置信度',float),
                ('om_device_id','昇腾设备编号',int),('backend','后端(auto/om/onnx/pt)',str)]
 
+
+def settings_fields(config):
+    """Hide model controls which cannot apply under the API-only policy."""
+    if not getattr(config.llm,'api_only',False):return FIELDS
+    hidden={'endpoint','model','api_fallback_local','timeout','max_tokens'}
+    return [(title,[item for item in items if not (
+                item[0]=='llm' and (item[1].startswith('local_') or item[1] in hidden))])
+            for title,items in FIELDS]
+
+
 def save_safety_settings(root,values):
     cfg=load_config(root);cfg.update(values);validate_safety(cfg)
     path=Path(cfg['_config_path'])
@@ -198,7 +217,7 @@ class SettingsPage(Page):
             "<Configure>", lambda event: canvas.itemconfigure(window_id, width=event.width)
         )
         row = 0
-        for group_title, items in FIELDS+[('YOLO 安全检测（保存后重启 app 生效）',
+        for group_title, items in settings_fields(app.config)+[('YOLO 安全检测（保存后重启 app 生效）',
                                           [('safety',key,label,kind) for key,label,kind in SAFETY_FIELDS])]:
             box = ttk.LabelFrame(container, text=group_title, padding=8)
             box.grid(row=row, column=0, sticky="ew", pady=(0, 8))
@@ -235,6 +254,10 @@ class SettingsPage(Page):
             widget.insert(0, str(value))
         path = config.path if config.path else "(未保存)"
         warnings = config.warnings()
+        vision=getattr(self.app,'vision',None)
+        runtime=vision.status() if vision else {}
+        if runtime.get('ready') and str(runtime.get('descriptor','')).startswith('mp478-sface128'):
+            warnings=[warning for warning in warnings if not warning.startswith('未找到人脸模型')]
         text = "配置文件：%s" % path
         dialog=getattr(self.app,'dialog',None)
         if dialog is not None:
@@ -246,7 +269,10 @@ class SettingsPage(Page):
 
     # ---------- 操作 ----------
     def save(self) -> None:
+        if getattr(self.app,'_attendance_mode_pending',False):
+            self.status_label.configure(text='考勤模式正在切换，请在重启完成后再保存设置');return
         config = self.app.config
+        candidate=Config.from_dict(config.to_dict());candidate.path=config.path;candidate.base_dir=config.base_dir
         safety_values={}
         try:
             for (section, field), (widget, kind) in self.vars.items():
@@ -260,30 +286,46 @@ class SettingsPage(Page):
                 else:
                     value = raw
                 if section=='safety':safety_values[field]=value
-                else:setattr(getattr(config, section), field, value)
-            config.validate()
+                else:setattr(getattr(candidate, section), field, value)
+            candidate.validate()
             check=load_config(config.root_dir());check.update(safety_values);validate_safety(check)
         except (ValueError, ConfigError) as exc:
             messagebox.showerror("设置未保存", "配置不合法：%s" % exc)
             self.load_values()
             return
-        config.save()
-        save_safety_settings(config.root_dir(),safety_values)
+        try:
+            candidate.save()
+            save_safety_settings(config.root_dir(),safety_values)
+        except (OSError,ValueError) as exc:
+            messagebox.showerror('设置未保存','写入配置失败：'+str(exc));return
+        for section in ('serial','camera','vision','gimbal','llm','tts','ui','storage'):
+            setattr(config,section,getattr(candidate,section))
+        config.path=candidate.path
         self.app.log("配置已保存：%s" % config.path)
         self.app.apply_config()
         self.load_values()
         messagebox.showinfo("设置", "已保存。安全检测与字号等界面参数需重启 app 生效。其他配置已应用。")
 
     def restore_defaults(self) -> None:
+        if getattr(self.app,'_attendance_mode_pending',False):
+            self.status_label.configure(text='考勤模式正在切换，请在重启完成后再恢复默认');return
         if not messagebox.askyesno("恢复默认", "将用内置默认值覆盖当前配置（不删除数据），继续？"):
             return
         from core.config import Config
 
-        defaults = Config()
         config = self.app.config
+        factory=config.root_dir()/'core/factory_config.json'
+        try:defaults=Config.load(factory,base_dir=config.root_dir()) if factory.is_file() else Config()
+        except (OSError,ValueError) as exc:
+            messagebox.showerror('恢复默认','部署默认配置无法读取：'+str(exc));return
+        defaults.path=config.path;defaults.base_dir=config.base_dir
+        # Changing attendance databases requires the dedicated safe restart.
+        defaults.storage.attendance_demo_mode=config.storage.attendance_demo_mode
+        try:defaults.validate();defaults.save()
+        except (OSError,ValueError,ConfigError) as exc:
+            messagebox.showerror('恢复默认','默认配置未应用：'+str(exc));return
         for section in ("serial", "camera", "vision", "gimbal", "llm", "tts", "ui", "storage"):
             setattr(config, section, getattr(defaults, section))
-        config.save()
         self.load_values()
         self.app.apply_config()
         self.app.log("配置已恢复默认值")
