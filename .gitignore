@@ -30,6 +30,7 @@
 *.xlsx
 *.csv
 *.md
+!/README.md
 *.txt
 !**/requirements*.txt
 !**/labels_wpn.txt
